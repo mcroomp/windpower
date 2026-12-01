@@ -1,12 +1,11 @@
 //! LinkHub's transfer jobs. MAVLink transaction and transfer mechanics live in
-//! `mavlink-protocol`; this module only schedules and records their results.
+//! [`crate::protocol`]; this module only schedules and records their results.
 
 use std::{ops::Deref, sync::Arc, time::Duration};
 
-use mavlink_protocol::client::{Protocol, TransferError, TransferSummary, new_protocol};
-
 use crate::{
     mavlink::MavlinkLinkHandle,
+    protocol::client::{Protocol, TransferError, TransferSummary, new_protocol},
     records::wall_time_ns,
     transfer::{Outcome, TransferHandle, TransferInfo, TransferKind, TransferRegistry},
 };

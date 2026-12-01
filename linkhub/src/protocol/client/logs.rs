@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use crate::codec::{
+use mavlink_protocol::codec::{
     MavMessage,
     dialect::{LOG_DATA_DATA, LOG_REQUEST_DATA_DATA, LOG_REQUEST_END_DATA, LOG_REQUEST_LIST_DATA},
 };
@@ -14,7 +14,7 @@ use super::{
     transfer::{TransferError as Failure, acquire, merge_cleanup},
     wait_for_message,
 };
-use crate::dataflash::{
+use crate::protocol::dataflash::{
     DataFlashError, DataPacket, LogDownload, LogEntry, LogList, Target as DataFlashTarget,
 };
 

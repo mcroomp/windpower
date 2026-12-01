@@ -3,15 +3,14 @@ name = "mavlink-protocol"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "MAVLink codec, generated ArduPilot dialect, transactions and file/log protocol drivers"
+description = "MAVLink codec and generated ArduPilot dialect"
 
 [lib]
 # The generated doc comments are XML descriptions, not Rust examples.
 doctest = false
 
 [features]
-default = ["std", "serde", "mav2-message-extensions", "dialect-ardupilotmega", "protocol"]
-protocol = ["codec", "dep:async-trait", "tokio/sync", "tokio/time", "tokio/macros"]
+default = ["std", "serde", "mav2-message-extensions", "dialect-ardupilotmega", "codec"]
 codec = ["std", "serde", "dialect-ardupilotmega", "dep:serde_json", "dep:thiserror", "dep:tokio", "dep:tracing"]
 std = ["mavlink-core/std"]
 serde = [
@@ -25,7 +24,6 @@ mav2-message-extensions = ["mavlink-bindgen/mav2-message-extensions"]
 dialect-ardupilotmega = []
 
 [dependencies]
-async-trait = { version = "0.1", optional = true }
 bitflags = { version = "2.9.1", default-features = false }
 mavlink-core = { version = "0.19.0", default-features = false, features = ["tokio"] }
 num-derive = "0.4"

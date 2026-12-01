@@ -14,7 +14,6 @@ use mavlink_protocol::codec::{
     dialect::{HEARTBEAT_DATA, MavAutopilot, MavModeFlag, MavState, MavType},
     json as dialect_json, message_from_fields, serialize_message,
 };
-use mavlink_protocol::transport::{BoxFuture, ReceivedMessage, Transport, TransportError};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::{
@@ -29,6 +28,7 @@ use crate::{
     discovery::{DiscoveryConfig, ScanReport},
     journal::{JournalError, JournalHandle},
     link_events::{FailureRepeats, LinkEvent, LinkEvents},
+    protocol::transport::{BoxFuture, ReceivedMessage, Transport, TransportError},
     records::{Direction, MavlinkFrame, RecordPayload, wall_time_ns},
 };
 

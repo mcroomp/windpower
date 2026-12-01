@@ -261,7 +261,7 @@ impl Operation {
 
     /// Opens `path` for reading, first clearing sessions a cancelled earlier
     /// transfer may have left open. The bulk read is done by
-    /// [`FtpReader`](crate::ftp_read::FtpReader), not by this operation.
+    /// [`FtpReader`](super::ftp_read::FtpReader), not by this operation.
     pub fn open_read(sequence: u16, path: &str) -> Self {
         Self::new(
             sequence,

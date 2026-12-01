@@ -18,7 +18,6 @@ use axum::{
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use mavlink_protocol::client::{OperationError, ParameterSetting, ParameterValue};
 use mavlink_protocol::codec::{dialect::MavCmd, json as dialect_json};
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
@@ -36,6 +35,7 @@ use crate::{
     mavlink::{LinkError, LinkStatus, MavlinkLinkHandle},
     motor::{MotorDirection, MotorError, MotorHandle},
     operations::MavlinkOperations,
+    protocol::client::{OperationError, ParameterSetting, ParameterValue},
     records::{
         DiagnosticEvent, DiagnosticLevel, JournalRecord, RecordPayload, SimClock, format_cursor,
         wall_time_ns,

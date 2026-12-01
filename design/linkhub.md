@@ -140,7 +140,7 @@ disconnects. Download content is released only once it is whole and verified;
 uploads complete only after the remote CRC matches. The application job registry
 lives in `linkhub/src/transfer/` and scheduling in
 `linkhub/src/operations/mod.rs`; MAVFTP/DataFlash engines live in
-`linkhub/mavlink-protocol/src/`.
+`linkhub/src/protocol/`.
 
 Route-by-route invocation examples, request bodies, and CLI usage live in
 [linkhub/README.md](../linkhub/README.md); this document keeps the shared API
@@ -528,21 +528,25 @@ serialization code generation stays in the protocol crate and is cached across
 application-only builds. Generated message types remain available for constructing
 commands and matching responses.
 
-The same crate owns command/acknowledgement, parameter, message-request and
+LinkHub's `protocol` module (`linkhub/src/protocol/`) owns
+command/acknowledgement, parameter, message-request and
 message-interval transactions, MAVFTP packets and stop-and-wait/burst transfer
 drivers, and DataFlash `LOG_*` listing/download reassembly and retries. Shared
 transfer statistics are protocol values, not dependencies on the application
-job registry. `client::new_protocol` accepts the host's `Arc<dyn Transport>` and
-returns `Arc<dyn client::Protocol>`; the concrete implementation is private.
+job registry. `protocol::client::new_protocol` accepts the host's
+`Arc<dyn protocol::transport::Transport>` and returns
+`Arc<dyn protocol::client::Protocol>`; the concrete implementation is private.
 The public trait and its implementation use `#[async_trait]`, which turns their
-`async fn` methods into boxed `Send` futures. These non-inlined entry points keep
-concrete protocol state machines inside the protocol crate; internal async helpers
-remain concrete. Erasing the transport or client alone does not erase future
-state machines: the boxed-future boundary is also required. Callers still use
+`async fn` methods into boxed `Send` futures. Internal async helpers remain
+concrete. Callers use
 `.await`, with borrowed inputs and typed results/errors unchanged. Boxing allocates
 per operation, not per transfer packet; the codec frame reader is not part of this
 transaction API. Cloned protocol handles share command and file/log transaction
 locks and MAVFTP sequence state.
+
+The generated dialect and concrete codec remain in `mavlink-protocol`; transaction
+and transfer-driver edits rebuild LinkHub without recompiling that stable crate,
+provided its inputs, dependency features and build configuration are unchanged.
 
 Single-parameter reads and writes resend the identical request at one-second
 intervals when no matching `PARAM_VALUE` arrives. Retries share the caller's
@@ -654,7 +658,7 @@ when the uploaded and destination types both match Int32. This is a distinct
 ArduPilot-specific packed-file protocol, not `PARAM_EXT_*` or bytewise classic
 parameter encoding. The typed parameter transaction API uses classic
 messages; the only packed-file use is the read-only experiment snapshot
-(`mavlink_protocol::client::decode_param_pack`). ArduPilot reports the virtual
+(`linkhub::protocol::client::decode_param_pack`). ArduPilot reports the virtual
 file's size as an estimate (`count × 12` bytes), so MAVFTP reads of `@` paths
 end at the first short chunk, or where a burst returns end-of-file before any
 data, and skip the CRC check.

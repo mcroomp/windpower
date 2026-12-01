@@ -14,9 +14,9 @@ use tokio::sync::watch;
 
 use crate::{
     journal::JournalHandle,
+    protocol::{client::TransferObserver, stats::TransferStats, transport::BoxFuture},
     records::{DiagnosticEvent, DiagnosticLevel, wall_time_ns},
 };
-use mavlink_protocol::{client::TransferObserver, stats::TransferStats, transport::BoxFuture};
 
 /// Finished transfers kept for inspection.
 const KEPT_FINISHED: usize = 32;

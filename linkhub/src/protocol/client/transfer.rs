@@ -1,6 +1,6 @@
 //! Progress and cancellation hooks; scheduling and job retention belong to the host.
 
-use crate::{stats::TransferStats, transport::BoxFuture};
+use crate::protocol::{stats::TransferStats, transport::BoxFuture};
 
 use super::OperationError;
 

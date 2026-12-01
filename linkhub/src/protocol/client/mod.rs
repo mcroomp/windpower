@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use crate::codec::{
+use mavlink_protocol::codec::{
     MavMessage,
     dialect::{
         AUTOPILOT_VERSION_DATA, COMMAND_ACK_DATA, COMMAND_LONG_DATA, MavCmd, MavParamType,
@@ -16,13 +16,13 @@ use tokio::{
     time,
 };
 
-use crate::types::CharArray;
-use crate::{
+use super::{
     dataflash::DataFlashError,
     ftp_read::FtpReadError,
     mavftp::MavFtpError,
     transport::{ReceivedMessage, Transport, TransportError},
 };
+use mavlink_protocol::types::CharArray;
 
 mod files;
 mod logs;
@@ -1108,10 +1108,10 @@ fn capability_services(capabilities: MavProtocolCapability) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::message_fields;
+    use mavlink_protocol::codec::message_fields;
 
     fn received(message: MavMessage, journal_sequence: u64) -> Arc<ReceivedMessage> {
-        use crate::Message as _;
+        use mavlink_protocol::Message as _;
         Arc::new(ReceivedMessage {
             cursor: format!("v1:{journal_sequence}"),
             system_id: 1,
