@@ -1,6 +1,4 @@
-//! MAVLink codec, generated `ardupilotmega` dialect and concrete async protocol
-//! transactions. Hosts supply [`transport::Transport`] and retain ownership of
-//! connections, observation cursors and transfer job policy.
+//! MAVLink codec and generated `ardupilotmega` dialect.
 //!
 //! This mirrors the `mavlink` crate (generated dialects plus `mavlink-core`),
 //! but its XML is vendored from the `ArduPilot/mavlink` commit that the ArduPilot
@@ -9,19 +7,6 @@
 
 #[cfg(feature = "codec")]
 pub mod codec;
-
-#[cfg(feature = "protocol")]
-pub mod client;
-#[cfg(feature = "protocol")]
-pub mod dataflash;
-#[cfg(feature = "protocol")]
-pub mod ftp_read;
-#[cfg(feature = "protocol")]
-pub mod mavftp;
-#[cfg(feature = "protocol")]
-pub mod stats;
-#[cfg(feature = "protocol")]
-pub mod transport;
 
 #[allow(clippy::all, clippy::pedantic, deprecated)]
 pub mod dialects {

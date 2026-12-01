@@ -15,17 +15,11 @@ serialization through the codec so its code generation is reused across
 application rebuilds. See the [architecture owner](../../design/linkhub.md#mavlink-value-representation)
 for the boundary and wire representation.
 
-The `client` module exposes an async `Protocol` trait. `client::new_protocol`
-accepts an `Arc<dyn transport::Transport>` supplied by the host and returns
-`Arc<dyn client::Protocol>` backed by a private implementation. `#[async_trait]`
-generates boxed `Send` futures so callers can `.await` typed results without
-compiling the concrete protocol futures. It owns command, parameter and message
-transactions plus MAVFTP and DataFlash protocol drivers. The `mavftp`,
-`ftp_read`, `dataflash` and `stats` modules provide packet/state-machine types
-and transfer accounting. LinkHub's host adapter retains actual transmission,
-connection and journal ownership; application transfer jobs retain progress,
-cancellation and content storage integration. See the architecture owner above
-for the complete ownership boundary.
+Command, parameter and message transactions, transport interfaces, MAVFTP and
+DataFlash drivers, and transfer accounting live in LinkHub's
+[protocol module](../src/protocol/mod.rs), not this crate. Changes to those
+operations therefore reuse the compiled dialect and concrete codec. See the
+architecture owner above for the complete ownership boundary.
 
 [ARDUPILOT_VERSION](ARDUPILOT_VERSION) records the pin and a SHA-256 per file:
 

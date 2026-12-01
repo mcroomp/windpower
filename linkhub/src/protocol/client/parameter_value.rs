@@ -1,7 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
 
 use super::{MavParamType, OperationError};
-use crate::codec::json as dialect_json;
+use mavlink_protocol::codec::json as dialect_json;
 
 /// ArduPilot scalar values, independent of classic-message or packed-file encoding.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -6,15 +6,17 @@ use std::sync::{
 use tokio::sync::watch;
 
 use super::*;
-use crate::{
+use crate::protocol::{
+    mavftp::{Opcode, Packet},
+    stats::TransferStats,
+    transport::BoxFuture,
+};
+use mavlink_protocol::{
     Message,
     codec::{
         dialect::{FILE_TRANSFER_PROTOCOL_DATA, LOG_DATA_DATA, LOG_ENTRY_DATA},
         message_fields,
     },
-    mavftp::{Opcode, Packet},
-    stats::TransferStats,
-    transport::BoxFuture,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -558,7 +560,9 @@ async fn file_success_terminates_before_crc_verification_and_keeps_progress() {
             Opcode::BurstReadFile => vec![42],
             Opcode::CalculateFileCrc32 => {
                 assert_eq!(index, 4, "reset, open, burst, terminate must precede CRC");
-                crate::mavftp::mavftp_crc32(&[42]).to_le_bytes().to_vec()
+                crate::protocol::mavftp::mavftp_crc32(&[42])
+                    .to_le_bytes()
+                    .to_vec()
             }
             _ => vec![],
         };

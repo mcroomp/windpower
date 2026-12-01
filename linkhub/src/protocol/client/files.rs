@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::codec::{MavMessage, dialect::FILE_TRANSFER_PROTOCOL_DATA};
+use mavlink_protocol::codec::{MavMessage, dialect::FILE_TRANSFER_PROTOCOL_DATA};
 use serde_json::{Value, json};
 use tokio::{sync::broadcast::error::RecvError, time};
 
@@ -12,7 +12,7 @@ use super::{
     transfer::{TransferError as Failure, acquire, merge_cleanup},
     wait_for_message,
 };
-use crate::{
+use crate::protocol::{
     ftp_read::{FtpReader, Timing},
     mavftp::{
         MavFtpError, Operation as MavFtpOperation, OperationResult as MavFtpResult, Packet,
@@ -279,11 +279,11 @@ impl ProtocolClient {
             stats.packets_received += 1;
             let (_, reply_payload) = ftp_payload(&reply).expect("wait predicate selected FTP");
             let reply_packet = Packet::decode(reply_payload)?;
-            if reply_packet.opcode == crate::mavftp::Opcode::Nak {
+            if reply_packet.opcode == crate::protocol::mavftp::Opcode::Nak {
                 stats.naks += 1;
             }
             operation.handle_reply(reply_packet)?;
-            if packet.opcode == crate::mavftp::Opcode::WriteFile {
+            if packet.opcode == crate::protocol::mavftp::Opcode::WriteFile {
                 *done = u64::from(packet.offset) + packet.data.len() as u64;
                 handle.progress(*done, *done, *stats);
                 deadline = time::Instant::now() + stall_timeout;
@@ -536,9 +536,9 @@ mod tests {
         let packet = Packet {
             sequence: 11,
             session: 0,
-            opcode: crate::mavftp::Opcode::Ack,
+            opcode: crate::protocol::mavftp::Opcode::Ack,
             size: 0,
-            request_opcode: crate::mavftp::Opcode::CreateDirectory as u8,
+            request_opcode: crate::protocol::mavftp::Opcode::CreateDirectory as u8,
             burst_complete: 0,
             offset: 0,
             data: Vec::new(),
@@ -548,12 +548,12 @@ mod tests {
         assert!(!ftp_reply_matches(
             &payload,
             11,
-            crate::mavftp::Opcode::CreateFile as u8
+            crate::protocol::mavftp::Opcode::CreateFile as u8
         ));
         assert!(ftp_reply_matches(
             &payload,
             11,
-            crate::mavftp::Opcode::CreateDirectory as u8
+            crate::protocol::mavftp::Opcode::CreateDirectory as u8
         ));
     }
 }

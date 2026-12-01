@@ -10,6 +10,7 @@ members = ["clientgen", "mavlink-protocol"]
 resolver = "2"
 
 [dependencies]
+async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 btleplug = "0.13"

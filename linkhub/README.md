@@ -30,7 +30,8 @@ The MAVLink dialect is generated at build time from ArduPilot's own definitions,
 vendored in `mavlink-protocol/definitions` (no submodule or network access is needed to
 build). LinkHub uses the `mavlink-protocol` crate (`mavlink-core` plus
 `mavlink-bindgen`; see [protocol README](mavlink-protocol/README.md)) for framing,
-CRC, message types, protocol transactions, and file/log transfer drivers. MAVLink
+CRC, and message types. LinkHub's [protocol module](src/protocol/mod.rs) owns
+transactions and file/log transfer drivers. MAVLink
 enumerations and bitmasks appear in JSON as `{"type": "MAV_X_NAME"}` objects and
 `" | "`-joined name strings; see
 [design/linkhub.md](../design/linkhub.md#mavlink-value-representation).
@@ -46,8 +47,9 @@ LinkHub while omitting debug information from third-party dependencies. This
 reduces normal compile/link time and target-directory growth without affecting
 optimized release builds.
 
-MAVLink encoding/decoding, generated-type JSON conversions, and protocol drivers live in
-`mavlink-protocol`, so application-only edits reuse their compiled code.
+MAVLink encoding/decoding and generated-type JSON conversions live in
+`mavlink-protocol`, so edits to LinkHub, including its protocol drivers, reuse
+the compiled dialect and codec.
 Use development builds for normal iteration; release builds still optimize the
 application. See [the protocol README](mavlink-protocol/README.md) for the boundary.
 

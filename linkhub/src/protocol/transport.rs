@@ -6,7 +6,7 @@ use std::{error::Error, future::Future, pin::Pin, sync::Arc};
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 
-use crate::codec::MavMessage;
+use mavlink_protocol::codec::MavMessage;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

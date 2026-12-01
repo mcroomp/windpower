@@ -33,9 +33,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mavlink_protocol::client::{
-    PARAM_PACK_PATH, TransferObserver, TransferSummary, decode_param_pack,
-};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -48,6 +45,7 @@ use uuid::Uuid;
 use crate::{
     journal::{JournalError, JournalHandle},
     operations::MavlinkOperations,
+    protocol::client::{PARAM_PACK_PATH, TransferObserver, TransferSummary, decode_param_pack},
     records::{DiagnosticEvent, DiagnosticLevel, SCHEMA_VERSION, format_cursor, wall_time_ns},
     transfer::TransferState,
 };
@@ -280,16 +278,15 @@ impl TransferObserver for UnobservedTransfer {
         false
     }
 
-    fn cancelled(&self) -> mavlink_protocol::transport::BoxFuture<'_, ()> {
+    fn cancelled(&self) -> crate::protocol::transport::BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
 
-    fn start(&self, _total_bytes: u64) -> mavlink_protocol::transport::BoxFuture<'_, ()> {
+    fn start(&self, _total_bytes: u64) -> crate::protocol::transport::BoxFuture<'_, ()> {
         Box::pin(async {})
     }
 
-    fn progress(&self, _done: u64, _received: u64, _stats: mavlink_protocol::stats::TransferStats) {
-    }
+    fn progress(&self, _done: u64, _received: u64, _stats: crate::protocol::stats::TransferStats) {}
 }
 
 impl ExperimentVehicle for MavlinkOperations {

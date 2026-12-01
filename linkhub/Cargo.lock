@@ -1089,6 +1089,7 @@ dependencies = [
 name = "linkhub"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "axum-server",
  "base64 0.22.1",
@@ -1218,7 +1219,6 @@ dependencies = [
 name = "mavlink-protocol"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "bitflags 2.13.2",
  "hex",
  "mavlink-bindgen",
