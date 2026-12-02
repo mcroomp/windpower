@@ -48,10 +48,37 @@ Verified behavior from `test.sh`:
   Python launch tools. The dependency layer omits local editable packages; each
   worker runs `uv sync --locked` after source synchronization to install those
   packages and verify the complete environment. A sync failure stops the worker.
-- Image-cache inputs include both manifests, the lockfile, and the Python pin;
-  dependency changes rebuild the environment rather than patching it with pip.
+- ArduPilot's separate Python 3.12 environment is installed from
+  `simulation/ardupilot-requirements.lock`, including its own tools and transitive
+  dependencies. Constraints exported from the RAWES lockfile require shared
+  packages to match exactly. Its upstream prerequisites installer then runs with
+  package-index access disabled: missing or incompatible Python packages fail
+  instead of fetching newer versions.
+- Image-cache inputs include both Python environments' manifests and lockfiles,
+  and the Python pin; dependency changes rebuild the environment rather than
+  patching it with pip.
 - Each selected file gets an outer wall-clock timeout through
   `RAWES_STACK_TEST_TIMEOUT_S` (default `600` seconds).
+
+## Updating ArduPilot Python dependencies
+
+The inputs in [ardupilot-requirements.in](../simulation/ardupilot-requirements.in)
+match the prerequisites installed by the pinned ArduPilot script with the Docker
+build's optional-tooling flags. Regenerate its lock from the repository root:
+
+```bash
+uv export --locked --group dev --extra simulation --extra sitl \
+    --no-emit-local --no-hashes --output-file tmp/ardupilot-shared-constraints.txt
+uv pip compile simulation/ardupilot-requirements.in \
+    --constraints tmp/ardupilot-shared-constraints.txt \
+    --python-version 3.12 --python-platform x86_64-manylinux_2_28 \
+    --no-header --no-annotate \
+    --output-file simulation/ardupilot-requirements.lock
+```
+
+Existing lockfile versions are retained when compatible. Add `--upgrade` only
+when intentionally updating ArduPilot-only dependencies. Shared-version
+conflicts must be resolved by updating the locks, not by relaxing constraints.
 
 ## Architecture facts the harness assumes
 

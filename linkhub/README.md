@@ -50,8 +50,11 @@ optimized release builds.
 MAVLink encoding/decoding and generated-type JSON conversions live in
 `mavlink-protocol`, so edits to LinkHub, including its protocol drivers, reuse
 the compiled dialect and codec.
-Use development builds for normal iteration; release builds still optimize the
-application. See [the protocol README](mavlink-protocol/README.md) for the boundary.
+Release builds enable incremental compilation for workspace crates and local
+path dependencies, reusing compiler work across edits at the cost of additional
+target-directory space. Optimization and codegen-unit counts retain Cargo's
+defaults. Use development builds for normal iteration.
+See [the protocol README](mavlink-protocol/README.md) for the dialect boundary.
 
 ## Generate the checked protocol artifacts
 

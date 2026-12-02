@@ -8,6 +8,8 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
         scripts/docker_image_hash.sh \
         .node-version \
         simulation/Dockerfile \
+        simulation/ardupilot-requirements.in \
+        simulation/ardupilot-requirements.lock \
         .python-version \
         pyproject.toml \
         uv.lock \
