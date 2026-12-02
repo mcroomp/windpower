@@ -1,0 +1,24 @@
+# Python prerequisites used by the pinned ArduPilot installer with graphical,
+# extended, coverage, and STM32 tooling disabled.
+pip
+packaging
+setuptools
+wheel
+attrdict3
+future
+lxml
+pymavlink
+pyserial
+MAVProxy
+geocoder
+empy==3.3.4
+pexpect
+ptyprocess
+dronecan
+flake8
+junitparser
+wsproto
+tabulate
+numpy
+pyparsing
+psutil

@@ -95,12 +95,20 @@ RUN git clone --depth 1 --recurse-submodules --shallow-submodules \
     && test "$(git -C "$ARDUPILOT_PATH" rev-parse HEAD)" = "$ARDUPILOT_COMMIT"
 
 WORKDIR "$ARDUPILOT_PATH"
+COPY --from=pyenv /usr/local/bin/uv /usr/local/bin/uv
 COPY --from=pyenv /tmp/rawes-python-constraints.txt /tmp/rawes-python-constraints.txt
-RUN PIP_CONSTRAINT=/tmp/rawes-python-constraints.txt \
+COPY simulation/ardupilot-requirements.lock /tmp/ardupilot-requirements.lock
+RUN uv venv --python /usr/bin/python3 "$ARDUPILOT_PATH/venv-ardupilot" \
+    && uv pip sync --python "$ARDUPILOT_PATH/venv-ardupilot/bin/python" \
+        --default-index "$PIP_INDEX_URL" \
+        --constraints /tmp/rawes-python-constraints.txt \
+        --build-constraints /tmp/ardupilot-requirements.lock \
+        --strict /tmp/ardupilot-requirements.lock \
+    && PIP_NO_INDEX=1 \
         SKIP_AP_GRAPHIC_ENV=1 SKIP_AP_EXT_ENV=1 SKIP_AP_COV_ENV=1 \
         DO_AP_STM_ENV=0 Tools/environment_install/install-prereqs-ubuntu.sh -y
 
-ENV PATH="/home/sim/venv-ardupilot/bin:${PATH}"
+ENV PATH="${ARDUPILOT_PATH}/venv-ardupilot/bin:${PATH}"
 RUN git config --global --add safe.directory "$ARDUPILOT_PATH" \
     && ./waf configure --board sitl \
     && ./waf --target bin/arducopter-heli
