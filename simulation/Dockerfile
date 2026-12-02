@@ -61,7 +61,10 @@ COPY pyproject.toml uv.lock .python-version ./
 COPY linkhub_client/pyproject.toml ./linkhub_client/pyproject.toml
 RUN uv python install 3.14.10 \
     && uv sync --locked --python 3.14.10 --managed-python \
-        --dev --extra simulation --extra sitl --no-install-local
+        --dev --extra simulation --extra sitl --no-install-local \
+    && uv export --locked --group dev --extra simulation --extra sitl \
+        --no-emit-local --no-hashes \
+        --output-file /tmp/rawes-python-constraints.txt
 
 # Activate venv for all subsequent RUN commands and the final shell
 ENV PATH="$VENV_DIR/bin:/usr/local/bin:$PATH"
@@ -92,7 +95,9 @@ RUN git clone --depth 1 --recurse-submodules --shallow-submodules \
     && test "$(git -C "$ARDUPILOT_PATH" rev-parse HEAD)" = "$ARDUPILOT_COMMIT"
 
 WORKDIR "$ARDUPILOT_PATH"
-RUN SKIP_AP_GRAPHIC_ENV=1 SKIP_AP_EXT_ENV=1 SKIP_AP_COV_ENV=1 \
+COPY --from=pyenv /tmp/rawes-python-constraints.txt /tmp/rawes-python-constraints.txt
+RUN PIP_CONSTRAINT=/tmp/rawes-python-constraints.txt \
+        SKIP_AP_GRAPHIC_ENV=1 SKIP_AP_EXT_ENV=1 SKIP_AP_COV_ENV=1 \
         DO_AP_STM_ENV=0 Tools/environment_install/install-prereqs-ubuntu.sh -y
 
 ENV PATH="/home/sim/venv-ardupilot/bin:${PATH}"

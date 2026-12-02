@@ -48,6 +48,11 @@ Verified behavior from `test.sh`:
   Python launch tools. The dependency layer omits local editable packages; each
   worker runs `uv sync --locked` after source synchronization to install those
   packages and verify the complete environment. A sync failure stops the worker.
+- ArduPilot's separate prerequisites installer receives pip constraints exported
+  from the same lockfile. Packages shared with the RAWES environment must use
+  those exact versions, even when the installer requests an upgrade; incompatible
+  requirements fail instead of selecting newer versions. ArduPilot-only packages
+  remain selected by its upstream installer.
 - Image-cache inputs include both manifests, the lockfile, and the Python pin;
   dependency changes rebuild the environment rather than patching it with pip.
 - Each selected file gets an outer wall-clock timeout through
