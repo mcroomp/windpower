@@ -50,7 +50,9 @@ describe("typed wire contract", () => {
     const batch = { records: [], next_cursor: "v1:42" };
     const fetchMock = stubFetch(batch);
     const controller = new AbortController();
-    expect(await new LinkHubApi().csvSamples("v1:8", "bench lift", 1000, controller.signal)).toEqual(batch);
+    expect(await new LinkHubApi().csvSamples({
+      after: "v1:8", source: "bench lift", limit: 1000, window: { lastMs: 301000 },
+    }, controller.signal)).toEqual(batch);
     expect(fetchMock).toHaveBeenCalledWith(
       "/v1/diagnostics/events?after=v1%3A8&source=bench+lift&event=csv.sample&limit=1000&last_ms=301000",
       expect.objectContaining({ method: "GET", signal: expect.any(AbortSignal) }),
@@ -58,6 +60,17 @@ describe("typed wire contract", () => {
     const signal = fetchMock.mock.lastCall?.[1].signal as AbortSignal;
     controller.abort();
     expect(signal.aborted).toBe(true);
+  });
+
+  it("can recover a fixed experiment calibration window outside the rolling chart history", async () => {
+    const fetchMock = stubFetch({ records: [], next_cursor: "v1:42" });
+    await new LinkHubApi().csvSamples({
+      after: "v1:8", source: "strain", window: { sinceNs: 10e9, untilNs: 15e9 },
+    });
+    const url = new URL(fetchMock.mock.lastCall![0], "http://localhost");
+    expect(url.searchParams.get("since_ns")).toBe("10000000000");
+    expect(url.searchParams.get("until_ns")).toBe("15000000000");
+    expect(url.searchParams.has("last_ms")).toBe(false);
   });
 
   it("reads CSV rows independently and propagates caller cancellation", async () => {

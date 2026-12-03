@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use crate::{
     journal::JournalHandle,
     protocol::{client::TransferObserver, stats::TransferStats, transport::BoxFuture},
-    records::{DiagnosticEvent, DiagnosticLevel, wall_time_ns},
+    records::{DiagnosticEvent, DiagnosticLevel},
 };
 
 /// Finished transfers kept for inspection.
@@ -197,7 +197,7 @@ impl TransferRegistry {
                     total_bytes: 0,
                     done_bytes: 0,
                     received_bytes: 0,
-                    created_ns: wall_time_ns(),
+                    created_ns: self.journal.now_ns(),
                     elapsed_ms: 0,
                     rate_bytes_per_s: 0.0,
                     stats: TransferStats::default(),
@@ -311,7 +311,7 @@ impl TransferRegistry {
             source: "linkhub.transfer".to_owned(),
             source_instance: "linkhub.transfer".to_owned(),
             source_sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
-            source_wall_time_ns: wall_time_ns(),
+            source_wall_time_ns: self.journal.now_ns(),
             source_monotonic_ns: None,
             sim_time_ns: None,
             sim_time_quality: None,

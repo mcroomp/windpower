@@ -69,6 +69,10 @@ if errorlevel 1 (
     echo ERROR: LinkHub UI directory was not found.
     exit /b 1
 )
+if "%LINKHUB_ONLY%"=="0" goto install_ui_dependencies
+if exist "node_modules\" goto build_ui
+
+:install_ui_dependencies
 echo [INFO] Installing LinkHub UI dependencies ...
 call npm ci --no-audit --no-fund
 if errorlevel 1 (
@@ -76,6 +80,8 @@ if errorlevel 1 (
     echo ERROR: LinkHub UI dependency installation failed.
     exit /b 1
 )
+
+:build_ui
 echo [INFO] Building LinkHub UI ...
 if "%LINKHUB_ONLY%"=="1" (
     call npm run build:assets
@@ -90,7 +96,9 @@ if errorlevel 1 (
 popd
 
 echo [INFO] Building LinkHub ...
-call cargo build --manifest-path "%REPO%\linkhub\Cargo.toml" --release
+set "CARGO_BUILD_FLAGS="
+if "%LINKHUB_ONLY%"=="1" set "CARGO_BUILD_FLAGS=--locked"
+call cargo build --manifest-path "%REPO%\linkhub\Cargo.toml" %CARGO_BUILD_FLAGS% --release
 if errorlevel 1 (
     echo ERROR: LinkHub build failed.
     exit /b 1
@@ -125,7 +133,9 @@ if not defined NODE_MAJOR (
     echo ERROR: .node-version must specify the supported Node.js major.
     exit /b 1
 )
-call powershell -NoProfile -ExecutionPolicy Bypass -File "%REPO%\scripts\setup_node.ps1" -RepoRoot "%REPO%" -NodeMajor "%NODE_MAJOR%"
+set "NODE_SETUP_FLAGS="
+if "%LINKHUB_ONLY%"=="1" set "NODE_SETUP_FLAGS=-InstallOnly"
+call powershell -NoProfile -ExecutionPolicy Bypass -File "%REPO%\scripts\setup_node.ps1" -RepoRoot "%REPO%" -NodeMajor "%NODE_MAJOR%" %NODE_SETUP_FLAGS%
 if errorlevel 1 (
     echo ERROR: Repository-local Node.js setup failed.
     exit /b 1

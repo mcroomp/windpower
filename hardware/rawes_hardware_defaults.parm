@@ -73,3 +73,16 @@ SERVO9_FUNCTION     36
 # all axes instead, see tests/sitl/rawes_sitl_defaults.parm). Bitmask reference
 # in tests/sitl/copter-heli.parm.
 GCS_PID_MASK        4
+
+# High-resolution onboard DataFlash capture, independent of MAVLink rates.
+# Keep normal log categories and enable fast attitude/PID and IMU records.
+# Parameter/mask reference: tests/sitl/copter-heli.parm (DataFlash logging).
+LOG_BACKEND_TYPE     1
+LOG_BITMASK     442367
+LOG_FILE_RATEMAX     0
+
+# Sensor-rate gyro/accelerometer batches from IMU1, before and after filtering.
+# Parameter reference and reboot requirements: tests/sitl/copter-heli.parm.
+INS_LOG_BAT_MASK     1
+INS_LOG_BAT_OPT      5
+INS_LOG_BAT_CNT   1024

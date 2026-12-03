@@ -1,28 +1,64 @@
 #pragma once
 
-#include <atomic>
 #include <stdint.h>
-#include <string.h>
 
-enum class CaptureMode : uint8_t { Two = 2, Four = 4 };
-enum class Hx711ReadStatus { Ready, Settling, Timeout };
+enum class Hx711ReadStatus { Ready, Settling, Timeout, Disabled };
 
-inline bool parseCaptureMode(const char *text, CaptureMode &mode) {
-    if (strcmp(text, "2") == 0) {
-        mode = CaptureMode::Two;
-    } else if (strcmp(text, "4") == 0) {
-        mode = CaptureMode::Four;
-    } else {
-        return false;
+struct InputConfig {
+    char channel = 'A';
+    uint8_t gain = 128;
+
+    bool operator==(const InputConfig &other) const {
+        return channel == other.channel && gain == other.gain;
     }
-    return true;
+};
+
+struct AmplifierConfig {
+    uint32_t settleMs = 400;
+    uint8_t inputCount = 1;
+    InputConfig inputs[2];
+
+    bool operator==(const AmplifierConfig &other) const {
+        if (settleMs != other.settleMs || inputCount != other.inputCount) {
+            return false;
+        }
+        for (unsigned i = 0; i < inputCount; ++i) {
+            if (!(inputs[i] == other.inputs[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct AcquisitionConfig {
+    uint32_t sampleIntervalMs = 100;
+    AmplifierConfig amplifiers[2];
+
+    bool operator==(const AcquisitionConfig &other) const {
+        return sampleIntervalMs == other.sampleIntervalMs &&
+            amplifiers[0] == other.amplifiers[0] && amplifiers[1] == other.amplifiers[1];
+    }
+};
+
+struct InputReading {
+    unsigned amplifier;
+    char channel;
+    uint8_t gain;
+    int32_t raw;
+};
+
+inline const char *inputLabel(const InputReading &reading) {
+    return reading.amplifier == 0 ? (reading.channel == 'A' ? "A1" : "A2") :
+        (reading.channel == 'A' ? "B1" : "B2");
 }
 
 class Hx711Input {
 public:
     template <class Adc, class Clock>
     Hx711ReadStatus read(
-        Adc &adc, Clock clock, uint32_t timeoutMs, uint8_t desiredGain, int32_t &raw
+        Adc &adc, Clock clock, uint32_t timeoutMs, uint8_t desiredGain,
+        uint32_t settleMs, int32_t &raw
     ) {
         if (desiredGain != selectedGain) {
             if (!adc.wait_ready_timeout(timeoutMs)) {
@@ -32,11 +68,16 @@ public:
             // These trailing clock pulses select the NEXT conversion, not the value just read.
             adc.read();
             selectedGain = desiredGain;
-            selectedAt = clock();
+            lastCheckedAt = clock();
+            settledMs = 0;
             return Hx711ReadStatus::Settling;
         }
-        // Cover the datasheet's worst-case settling time at 10 samples/second.
-        if (static_cast<uint32_t>(clock() - selectedAt) < 400) {
+        const uint32_t now = clock();
+        if (settledMs < settleMs) {
+            settledMs += static_cast<uint32_t>(now - lastCheckedAt);
+        }
+        lastCheckedAt = now;
+        if (settledMs < settleMs) {
             return Hx711ReadStatus::Settling;
         }
         if (!adc.wait_ready_timeout(timeoutMs)) {
@@ -46,61 +87,52 @@ public:
         return Hx711ReadStatus::Ready;
     }
 
+    uint8_t gain() const { return selectedGain; }
+
 private:
     uint8_t selectedGain = 0;
-    uint32_t selectedAt = 0;
+    uint32_t lastCheckedAt = 0;
+    uint64_t settledMs = 0;
 };
 
-struct CaptureValues {
-    CaptureMode mode;
-    bool secondary;
-    int32_t raw[2];
-};
-
-inline uint8_t captureGain(const CaptureValues &values) {
-    return values.mode == CaptureMode::Two ? 128 : (values.secondary ? 32 : 64);
-}
-
-inline const char *captureLabel(const CaptureValues &values, unsigned amplifier) {
-    if (values.mode == CaptureMode::Two) {
-        return amplifier == 0 ? "A" : "B";
-    }
-    return amplifier == 0 ? (values.secondary ? "A2" : "A1") :
-        (values.secondary ? "B2" : "B1");
-}
-
-class CaptureAcquisition {
+class AmplifierAcquisition {
 public:
-    std::atomic<uint8_t> activeMode{0};
+    void configure(const AmplifierConfig &requested) {
+        if (!configured || !(settings == requested)) {
+            settings = requested;
+            input = Hx711Input{};
+            nextInput = 0;
+            hasSample = false;
+            configured = true;
+        }
+    }
 
     template <class Adc, class Clock>
     Hx711ReadStatus read(
-        Adc &first, Adc &second, Clock clock, uint32_t timeoutMs,
-        CaptureMode requested, CaptureValues &values
+        Adc &adc, Clock clock, uint32_t timeoutMs, unsigned amplifier, InputReading &reading
     ) {
-        if (requested != mode) {
-            mode = requested;
-            secondary = false;
+        if (settings.inputCount == 0) {
+            return Hx711ReadStatus::Disabled;
         }
-        CaptureValues next{mode, secondary, {0, 0}};
-        const uint8_t gain = captureGain(next);
-        const auto firstStatus = inputs[0].read(first, clock, timeoutMs, gain, next.raw[0]);
-        const auto secondStatus = inputs[1].read(second, clock, timeoutMs, gain, next.raw[1]);
-        if (firstStatus != Hx711ReadStatus::Ready || secondStatus != Hx711ReadStatus::Ready) {
-            activeMode.store(0);
-            return firstStatus == Hx711ReadStatus::Timeout || secondStatus == Hx711ReadStatus::Timeout ?
-                Hx711ReadStatus::Timeout : Hx711ReadStatus::Settling;
+        const InputConfig &selected = settings.inputs[nextInput];
+        int32_t raw;
+        const auto status = input.read(
+            adc, clock, timeoutMs, selected.gain, settings.settleMs, raw);
+        if (status == Hx711ReadStatus::Ready) {
+            reading = {amplifier, selected.channel, selected.gain, raw};
+            hasSample = true;
+            nextInput = (nextInput + 1) % settings.inputCount;
         }
-        values = next;
-        activeMode.store(static_cast<uint8_t>(mode));
-        if (mode == CaptureMode::Four) {
-            secondary = !secondary;
-        }
-        return Hx711ReadStatus::Ready;
+        return status;
     }
 
+    bool applied() const { return settings.inputCount == 0 || hasSample; }
+    uint8_t selectedGain() const { return input.gain(); }
+
 private:
-    Hx711Input inputs[2];
-    CaptureMode mode = CaptureMode::Two;
-    bool secondary = false;
+    AmplifierConfig settings;
+    Hx711Input input;
+    uint8_t nextInput = 0;
+    bool configured = false;
+    bool hasSample = false;
 };

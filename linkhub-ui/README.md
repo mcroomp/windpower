@@ -10,9 +10,11 @@ MAVLink encoding limits still apply at the vehicle boundary; see
 ## CSVs pane
 
 When LinkHub receives CSV rows, the **CSVs** button appears and its pane opens.
-It shows the latest raw **A1, A2, B1, B2** values from the current file's recent
-readings, its filename and host
+It shows the latest raw **A1, A2, B1** values from the current file's recent
+readings (B2 has no gauge connected, so its rows are ignored by the pane but
+still journaled), its filename and host
 receive time, and a live count of newly accepted CSV rows since LinkHub started.
+During an experiment, or after **Zero gauges**, the table also shows each input's zeroed ADC counts.
 Headers, duplicate retries, and rejected rows do not increase the count; it
 continues across CSV files and resets on service restart. Other mapped CSV fields
 are not displayed. Use the button to
@@ -22,8 +24,18 @@ so no vehicle heartbeat is needed. Old values retain their receive time; network
 errors are displayed explicitly, not presented as fresh readings.
 The offline demo has no CSV feed and does not fabricate samples.
 
-The same graph overlays **raw A1, A2, B1, B2 ADC counts**, each in a distinct
-color, with matching dashed **trailing 1-second arithmetic means**.
+Each input has its own graph, with ADC counts in a distinct color and a matching
+dashed **trailing 1-second arithmetic mean**. Each y-axis uses symmetric limits
+at **± the nearest-rank 95th percentile of that input's visible absolute
+readings**, with magnitude-appropriate ticks. A channel with only a mean visible
+uses those mean values for its limit. Small signals remain visible beside
+channels with much larger magnitudes, without occasional extreme spikes
+stretching the axis. The axis is not rounded or padded beyond this limit.
+An all-zero percentile uses ±1 ADC count to avoid a zero-height axis.
+The chart reports its `P95` limit and clipped-reading count. Readings or means
+outside the range have larger square markers at the corresponding chart edge
+and break the drawn curve; underlying readings, means and recordings remain
+unchanged. Scaling always includes zero, including outside an experiment.
 It splits the firmware's one-reading-per-row `input`/`raw` CSV mapping into
 independent traces; alternating inputs are not treated as zeros or as gaps
 in another input's curve. There is no force conversion or gain normalization.
@@ -34,12 +46,44 @@ elapsed estimated acquisition time, reconstructed by LinkHub from the relative
 device clock and periodic batch receipts, not a synchronized ESP wall clock.
 Host receipt time remains separate in the header.
 
+At each experiment start, each input's arithmetic mean of readings journaled
+during the first five seconds becomes its zero. **Keep the gauges unloaded
+during those five seconds.** This uses LinkHub ingest time in the half-open
+window `[started_at_ns, started_at_ns + 5 seconds)`, after the experiment's
+start cursor, not the ESP's absolute clock or estimated acquisition timestamps.
+The offset is fixed for the rest of that experiment and subtracted from both
+the plotted readings and their one-second means. Original CSV values and
+journal/experiment recordings are never modified; there is still no force
+conversion or gain normalization. Keep gains unchanged within an experiment.
+
+The pane shows calibration progress and does not plot uncalibrated values as
+zeroed readings. Inputs with no finite readings in the calibration window show
+**no baseline samples**, not an invented zero. Baselines are read from the
+experiment's original journal window even when the browser opens more than five
+minutes later. They survive graph-history pruning and file/clock-epoch changes,
+and reset for a new experiment or source/service restart. During an experiment,
+only rows after its start cursor are plotted, so a UTC correction between
+experiments cannot mix older rows into the new calibration. The window follows
+LinkHub's experiment time rather than the browser wall clock.
+
+Outside an active experiment, the pane displays raw counts until you press
+**Zero gauges**. That immediately averages each input's retained samples that
+LinkHub received in the five seconds ending at the newest receipt, without
+waiting for new data or using the browser clock, and subtracts the result from
+the table and graphs. The averaging window is inclusive at both ends. Inputs
+with no readings in that window show **no baseline samples**. The zero is
+display-only: recordings are untouched. It lasts until **Clear zero**, an
+experiment start (the button is hidden while the experiment's own first-five-
+second zero applies), or a source/service restart. With no CSV samples
+retained, the button is disabled. If it is pressed anyway, it reports an error.
+
 The chart shows a rolling five minutes of samples for the current source, even
 when uploads pause. It reads recent `csv.sample` diagnostics, not the five-row
 status preview, with an extra second for smoothing at the left edge. The full
 journal and cumulative row count are unchanged. Cursor pages, including empty advancing
-pages, are consumed up to each poll's snapshot tail (at most 32 pages per poll).
-Every fetched batch redraws immediately, without replay or animation; the next
+pages, are consumed up to each poll's snapshot tail (at most 32 pages per poll,
+shared between calibration recovery and chart history).
+Every fetched chart batch redraws immediately, without replay or animation; the next
 poll resumes any backlog. The chart retains at most 10,000 samples. Files and
 clock epochs have separate curves and averaging windows; out-of-order samples
 are sorted within their segment. Old samples without acquisition metadata are
@@ -51,6 +95,24 @@ Enable the receiver with `LINKHUB_CSV_MAP` or `--csv-map`; see
 [CSV ingestion and the ESP32 example](../linkhub/README.md#generic-csv-ingestion).
 
 ## Build and launch
+
+### Yaw PID controls
+
+The Yaw pane has a vertical gain panel to the left of the graph. Its +/-
+buttons change `ATC_RAT_YAW_P` and `ATC_RAT_YAW_I` by 0.01 and
+`ATC_RAT_YAW_D` by 0.001, with a floor of zero. Changes apply immediately
+to the vehicle through LinkHub; they do not arm or change modes. Each click
+reads the current vehicle value before writing and verifies the returned value.
+Controls are disabled during requests. Gains load when the pane opens;
+**Refresh gains** reloads them after external edits or an error. Errors are
+shown in the panel and terminal, and unconfirmed values are cleared.
+The offline demo rejects gain writes as read-only.
+
+PID, RPM and ESC curves use each frame's LinkHub receipt timestamp, independently
+of browser polling batches. Receipt times are not redistributed onto a fitted
+sample grid, so real arrival bursts and gaps remain visible. Vehicle-stamped
+streams retain vehicle-clock alignment. Receipt is not generation time:
+transport buffering and latency still limit cross-stream timing precision.
 
 ### Standalone offline demo / GitHub Pages
 
@@ -139,9 +201,12 @@ For SITL:
 ```
 
 Add `--build` to rebuild the browser assets and release LinkHub binary before
-launching (Bluetooth support is always included). This prepares the build
-dependencies but skips Python setup, Ruff, Pyright, and the standalone
-TypeScript check:
+launching (Bluetooth support is always included). This reuses the installed
+repository-local Node.js runtime and UI dependencies without checking for
+updates or reinstalling them. Missing build tools or Node.js are installed;
+`npm ci` runs only when `linkhub-ui/node_modules` is absent. Rust builds use
+the existing lockfile (`--locked`), downloading only missing dependencies.
+It skips Python setup, Ruff, Pyright, and the standalone TypeScript check:
 
 ```powershell
 .\run_linkhub_ui.cmd --build auto
@@ -159,6 +224,8 @@ selection and certificate behavior.
 
 `setup.cmd` owns tool installation, uv-managed Python, dependencies, and both
 builds; see the [root setup instructions](../README.md#running-tests).
+Run it directly to refresh runtimes and synchronize dependencies, including
+after changing the UI dependency manifests.
 The launcher also runs setup automatically when either build artifact is
 missing or the existing LinkHub binary rejects the launcher's arguments. It
 checks argument compatibility with `serve --help` before opening connections.

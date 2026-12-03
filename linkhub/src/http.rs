@@ -33,7 +33,6 @@ use crate::{
     protocol::client::{OperationError, ParameterSetting, ParameterValue},
     records::{
         DiagnosticEvent, DiagnosticLevel, JournalRecord, RecordPayload, SimClock, format_cursor,
-        wall_time_ns,
     },
     transfer::{CancelResult, ContentError, TransferInfo, TransferRegistry},
 };
@@ -232,6 +231,7 @@ pub fn router_with_motor_and_static(
             config.directory,
             journal.clone(),
             snapshot_source,
+            config.time_synchronizer,
         ))
     });
     let router = Router::new()
@@ -787,7 +787,7 @@ async fn mavlink_messages(
             .read_after_bounded(cursor, MAX_JOURNAL_SCAN_RECORDS)
             .await?;
         if let (Some(max_lag_ms), Some(first)) = (query.max_lag_ms, read.records.first())
-            && wall_time_ns().saturating_sub(first.ingest_time_ns)
+            && state.journal.now_ns().saturating_sub(first.ingest_time_ns)
                 > max_lag_ms.saturating_mul(1_000_000)
         {
             let (tail, tail_clock) = state.journal.checkpoint().await?;
@@ -862,9 +862,12 @@ async fn read_message_range(
     }
     let window = TimeWindow {
         since_ns: query.since_ns.or_else(|| {
-            query
-                .last_ms
-                .map(|ms| wall_time_ns().saturating_sub(ms.saturating_mul(1_000_000)))
+            query.last_ms.map(|ms| {
+                state
+                    .journal
+                    .now_ns()
+                    .saturating_sub(ms.saturating_mul(1_000_000))
+            })
         }),
         until_ns: query.until_ns,
     };
@@ -947,9 +950,12 @@ async fn read_record_batch(
 
     loop {
         let tail_before_read = state.journal.tail();
-        let since_ns = query
-            .last_ms
-            .map(|ms| wall_time_ns().saturating_sub(ms.saturating_mul(1_000_000)));
+        let since_ns = query.last_ms.map(|ms| {
+            state
+                .journal
+                .now_ns()
+                .saturating_sub(ms.saturating_mul(1_000_000))
+        });
         let read = state
             .journal
             .read_window_bounded(
@@ -1643,6 +1649,7 @@ async fn camera_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>
         "phones": store.cameras(),
         "experiment_id": active.map(|active| active.id),
         "videos": videos,
+        "now_ns": state.journal.now_ns(),
     })))
 }
 
@@ -2222,6 +2229,7 @@ mod tests {
                 None,
                 Some(ExperimentConfig {
                     directory: temp.path().join("experiments"),
+                    time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
                     camera: Some(CameraConfig {
                         address: listen.parse().unwrap(),
                         https_port: 9443,
@@ -2255,6 +2263,7 @@ mod tests {
             None,
             Some(ExperimentConfig {
                 directory: temp.path().join("experiments"),
+                time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
                 camera: Some(CameraConfig {
                     address: "192.168.1.20".parse().unwrap(),
                     https_port: 9443,

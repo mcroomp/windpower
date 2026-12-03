@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     journal::{JournalError, JournalHandle},
-    records::{DiagnosticEvent, DiagnosticLevel, format_cursor, wall_time_ns},
+    records::{DiagnosticEvent, DiagnosticLevel, format_cursor},
 };
 
 pub(crate) const MAX_CSV_BYTES: usize = 64 * 1024;
@@ -382,7 +382,7 @@ impl CsvStore {
             ));
         }
         let samples = self.mapping.parse(body)?;
-        let received_time_ns = wall_time_ns();
+        let received_time_ns = self.journal.now_ns();
         let batch_anchor_ns = samples.last().and_then(|sample| sample.time_of_day_ns);
         let mut state = self.state.lock().await;
         let mut result = CsvBatchResult {

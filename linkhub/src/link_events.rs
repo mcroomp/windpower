@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::{
     discovery::ScanReport,
     journal::JournalHandle,
-    records::{DiagnosticEvent, DiagnosticLevel, wall_time_ns},
+    records::{DiagnosticEvent, DiagnosticLevel},
 };
 
 /// Link lifecycle diagnostic. The variant's fields become the journaled
@@ -129,6 +129,10 @@ pub(crate) struct LinkEvents {
 }
 
 impl LinkEvents {
+    pub(crate) fn now_ns(&self) -> u64 {
+        self.journal.now_ns()
+    }
+
     pub(crate) fn new(journal: JournalHandle, link_id: &str) -> Self {
         Self {
             journal,
@@ -160,7 +164,7 @@ impl LinkEvents {
             source: "linkhub.link".to_owned(),
             source_instance: format!("linkhub.link.{link}"),
             source_sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
-            source_wall_time_ns: wall_time_ns(),
+            source_wall_time_ns: self.journal.now_ns(),
             source_monotonic_ns: None,
             sim_time_ns: None,
             sim_time_quality: None,

@@ -11,7 +11,6 @@ import sys
 import textwrap
 from threading import Thread
 import tomllib
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -227,42 +226,81 @@ def test_esp_launcher_configures_csv_and_preserves_configured_connection(
 
 @WINDOWS_ONLY
 @pytest.mark.parametrize(
-    ("already_configured", "readback_matches", "mode_applies"),
-    [(False, True, True), (True, True, True), (False, False, True), (True, True, False)],
-    ids=["new-destination", "unchanged-destination", "destination-mismatch", "mode-mismatch"],
+    ("already_configured", "inputs_configured", "readback_matches", "inputs_apply", "patch_fails"),
+    [
+        (False, False, True, True, False),
+        (True, False, True, True, False),
+        (True, True, True, True, False),
+        (False, True, True, True, False),
+        (False, False, False, True, False),
+        (True, False, True, False, False),
+        (False, False, True, True, True),
+    ],
+    ids=[
+        "new-destination", "unchanged-destination", "unchanged-config", "destination-only",
+        "destination-mismatch", "inputs-mismatch", "patch-failure",
+    ],
 )
 def test_esp_csv_configuration_verifies_routed_destination(
-    already_configured: bool, readback_matches: bool, mode_applies: bool,
+    already_configured: bool, inputs_configured: bool, readback_matches: bool,
+    inputs_apply: bool, patch_fails: bool,
 ):
-    requests: list[str] = []
-    destination = "http://127.0.0.1:9123/v1/csv" if already_configured else ""
-    page_reads = 0
+    requests: list[tuple[str, str]] = []
+    target = "http://127.0.0.1:9123/v1/csv"
+    four_inputs = [{"channel": "A", "gain": 64}, {"channel": "B", "gain": 32}]
+    initial_inputs = four_inputs if inputs_configured else [{"channel": "A", "gain": 128}]
+    config = {
+        "sample_interval_ms": 150,
+        "amplifiers": {
+            "A": {"inputs": initial_inputs, "settle_ms": 500},
+            "B": {"inputs": initial_inputs, "settle_ms": 600},
+        },
+        "csv": {"destination": target if already_configured else ""},
+        "time": {"ntp_server": "time.example"},
+    }
+    config_reads = 0
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            nonlocal destination, page_reads
-            requests.append(self.path)
-            url = urlsplit(self.path)
-            status = 200
-            if url.path == "/create_new_csv":
-                assert not already_configured, "Must not rotate/flush an unchanged destination."
-                destination = parse_qs(url.query)["url"][0]
-                body = b"Set URL"
-            elif url.path in ("/set_hx711", "/hx711"):
-                if url.path == "/set_hx711":
-                    assert parse_qs(url.query) == {"mode": ["4"]}
-                    status = 202
-                body = json.dumps({"requested_mode": 4 if mode_applies else 2}).encode()
-            else:
-                page_reads += 1
-                value = destination if page_reads == 1 or readback_matches else "http://old.example/csv"
-                body = f"<input id='CSVStorageURL' value='{value}'>".encode()
+        def respond(self, status: int, value: object):
+            body = json.dumps(value).encode()
             self.send_response(status)
-            content_type = "application/json" if url.path in ("/set_hx711", "/hx711") else "text/html"
-            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_GET(self):
+            nonlocal config_reads
+            requests.append(("GET", self.path))
+            assert self.path == "/api/config"
+            config_reads += 1
+            response = json.loads(json.dumps(config))
+            if config_reads > 1 and not readback_matches:
+                response["csv"]["destination"] = "http://wrong.example/csv"
+            self.respond(200, response)
+
+        def do_PATCH(self):
+            requests.append(("PATCH", self.path))
+            assert self.path == "/api/config"
+            assert self.headers["Content-Type"].startswith("application/json")
+            patch = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            expected = {}
+            if not already_configured:
+                expected["csv"] = {"destination": target}
+            if not inputs_configured:
+                expected["amplifiers"] = {
+                    "A": {"inputs": four_inputs}, "B": {"inputs": four_inputs},
+                }
+            assert patch == expected, "Must patch only changed fields; never rotate a file."
+            if patch_fails:
+                self.respond(503, {"error": "Old CSV receiver unavailable"})
+                return
+            if "csv" in patch:
+                config["csv"].update(patch["csv"])
+            if "amplifiers" in patch and inputs_apply:
+                for name in ("A", "B"):
+                    config["amplifiers"][name].update(patch["amplifiers"][name])
+            self.respond(202 if "amplifiers" in patch else 200, {"changed": True, "revision": 2})
 
         def log_message(self, format: str, *args: object) -> None:
             pass
@@ -281,20 +319,24 @@ def test_esp_csv_configuration_verifies_routed_destination(
         server.shutdown()
         server.server_close()
         thread.join()
-    assert destination == "http://127.0.0.1:9123/v1/csv"
-    expected = ["/"] + ([] if already_configured else ["/create_new_csv"]) + ["/"]
-    if readback_matches:
-        expected += ["/set_hx711"]
-        if mode_applies:
-            expected += ["/hx711"]
-    assert [urlsplit(path).path for path in requests] == expected
-    if readback_matches and mode_applies:
+    expected_requests = [("GET", "/api/config")]
+    if not already_configured or not inputs_configured:
+        expected_requests.append(("PATCH", "/api/config"))
+    if not patch_fails:
+        expected_requests.append(("GET", "/api/config"))
+    assert requests == expected_requests
+    assert config["sample_interval_ms"] == 150
+    assert config["amplifiers"]["A"]["settle_ms"] == 500
+    assert config["amplifiers"]["B"]["settle_ms"] == 600
+    assert config["time"]["ntp_server"] == "time.example"
+    if readback_matches and inputs_apply and not patch_fails:
         assert result.returncode == 0, result.stdout + result.stderr
-        assert f"Verified ESP CSV destination: {destination}" in result.stdout
-        assert "Verified ESP capture mode: 4 inputs" in result.stdout
+        assert f"Verified ESP CSV destination: {target}" in result.stdout
+        assert "Verified ESP requested inputs" in result.stdout
     else:
         assert result.returncode != 0
-        assert ("capture mode" if readback_matches else "read-back did not match") in result.stderr
+        if not patch_fails:
+            assert ("four-input configuration" if readback_matches else "destination read-back") in result.stderr
 
 
 @WINDOWS_ONLY
@@ -397,7 +439,10 @@ def test_setup_uses_local_node_and_npm_despite_incompatible_shared_versions(
 
 
 @WINDOWS_ONLY
-@pytest.mark.parametrize("scenario", ["install", "upgrade", "current", "checksum", "no-release", "network"])
+@pytest.mark.parametrize("scenario", [
+    "install", "upgrade", "current", "checksum", "no-release", "network",
+    "install-only-existing", "install-only-missing", "install-only-incomplete",
+])
 def test_local_node_installer(
     tmp_path: Path, scenario: str,
 ):
@@ -411,8 +456,9 @@ def test_local_node_installer(
     project.mkdir()
     install = project / ".tools" / "node"
     install.mkdir(parents=True)
-    if scenario == "current":
+    if scenario in ("current", "install-only-existing", "install-only-incomplete"):
         os.link(node, install / "node.exe")
+    if scenario in ("current", "install-only-existing"):
         (install / "npm.cmd").write_text("@exit /b 0")
     if scenario in ("upgrade", "checksum", "no-release", "network"):
         (install / "old-version").write_text("previous installation")
@@ -440,7 +486,9 @@ def test_local_node_installer(
     wrapper.write_text(textwrap.dedent(r"""
         function Invoke-RestMethod {
             param($Uri, $TimeoutSec)
-            if ($env:TEST_NODE_SCENARIO -eq 'network') { throw 'Test network failure' }
+            if ($env:TEST_NODE_SCENARIO -in @('network', 'install-only-existing')) {
+                throw 'Test network failure'
+            }
             Get-Content $env:TEST_NODE_INDEX -Raw | ConvertFrom-Json
         }
         function Invoke-WebRequest {
@@ -462,14 +510,18 @@ def test_local_node_installer(
             New-Item -ItemType HardLink -Path (Join-Path $extracted 'node.exe') -Target $env:TEST_NODE | Out-Null
             '@exit /b 0' | Set-Content (Join-Path $extracted 'npm.cmd')
         }
-        & $args[0] -RepoRoot $args[1] -NodeMajor $args[2]
+        & $args[0] -RepoRoot $args[1] -NodeMajor $args[2] `
+            -InstallOnly:($env:TEST_NODE_SCENARIO.StartsWith('install-only-'))
     """), encoding="ascii")
     result = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper),
          str(REPO / "scripts" / "setup_node.ps1"), str(project), major],
         capture_output=True, text=True, env=env, timeout=20,
     )
-    if scenario in ("install", "upgrade", "current"):
+    if scenario in (
+        "install", "upgrade", "current",
+        "install-only-existing", "install-only-missing", "install-only-incomplete",
+    ):
         assert result.returncode == 0, result.stdout + result.stderr
         assert subprocess.check_output([str(install / "node.exe"), "--version"], text=True).strip() == version
         assert (install / "npm.cmd").is_file()
@@ -621,6 +673,30 @@ def test_launcher_delegates_setup_and_preserves_connection_arguments(
     assert '--port "9123"' in result.stdout
     assert "--listen 0.0.0.0" in result.stdout
     assert "--baud" not in result.stdout
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("dependencies_installed", [False, True])
+def test_launcher_build_reuses_installed_dependencies(
+    bootstrap: tuple[Path, Path, Path, dict[str, str]], dependencies_installed: bool,
+):
+    installed_tools(bootstrap)
+    project, _, _, env = bootstrap
+    env["MOCK_BUILD_ARTIFACTS"] = "1"
+    if dependencies_installed:
+        (project / "linkhub-ui" / "node_modules").mkdir()
+        env["MOCK_FAIL"] = "npm-ci"
+    result = run_script(bootstrap, "run_linkhub_ui.cmd", "--build", "auto")
+    assert result.returncode == 7, result.stdout + result.stderr
+    calls = commands(bootstrap)
+    assert ("npm ci --no-audit --no-fund" in calls) is not dependencies_installed
+    assert "npm run build:assets" in calls
+    assert any("setup_node.ps1" in line and "-InstallOnly" in line for line in calls)
+    assert any(
+        line.startswith("cargo build ") and "--locked --release" in line for line in calls
+    )
+    assert not any(line.startswith(("uv ", "winget ")) for line in calls)
+    assert "MOCK_SERVER" in result.stdout
 
 
 @WINDOWS_ONLY

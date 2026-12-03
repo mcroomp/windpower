@@ -5,7 +5,6 @@ import { enumName, hasFlag, heartbeatState } from "./mav";
 import { copterModeName } from "./modes";
 import type { MessageRecord } from "./types";
 import {
-  dejitter,
   estimateLag,
   lowerBound,
   twistAboutBodyZ,
@@ -44,18 +43,13 @@ const SEVERE_SEVERITIES = new Set([
 
 /**
  * Parallel columns sharing one time axis. Stamped sets carry times derived
- * from the vehicle clock. Arrival sets only know when a frame reached LinkHub,
- * so their times are de-batched on read.
+ * from the vehicle clock. Arrival sets preserve LinkHub's per-frame receipt times.
  */
 export class Samples<K extends string> {
   private readonly raw: number[] = [];
   private readonly columns: Record<K, number[]>;
-  private smoothed: number[] | null = null;
 
-  constructor(
-    private readonly names: readonly K[],
-    private readonly arrivalTimed: boolean,
-  ) {
+  constructor(private readonly names: readonly K[]) {
     this.columns = Object.fromEntries(names.map((name) => [name, [] as number[]])) as Record<K, number[]>;
   }
 
@@ -64,11 +58,7 @@ export class Samples<K extends string> {
   }
 
   get t(): readonly number[] {
-    if (!this.arrivalTimed) {
-      return this.raw;
-    }
-    this.smoothed ??= dejitter(this.raw);
-    return this.smoothed;
+    return this.raw;
   }
 
   v(name: K): readonly number[] {
@@ -81,7 +71,6 @@ export class Samples<K extends string> {
     for (const name of this.names) {
       this.columns[name].push(row[name]);
     }
-    this.smoothed = null;
   }
 
   /** Drops samples that arrived before `cutoff`. */
@@ -94,7 +83,6 @@ export class Samples<K extends string> {
     for (const name of this.names) {
       this.columns[name].splice(0, drop);
     }
-    this.smoothed = null;
   }
 
   clear(): void {
@@ -102,7 +90,6 @@ export class Samples<K extends string> {
     for (const name of this.names) {
       this.columns[name].length = 0;
     }
-    this.smoothed = null;
   }
 }
 
@@ -165,20 +152,19 @@ function wrapDegrees(angle: number): number {
 
 export class YawModel {
   /** ATTITUDE_QUATERNION: unwrapped heading, heading the target implies, error and gyro rate. */
-  readonly att = new Samples(["hdg", "hdgT", "hdgErr", "gyro"] as const, false);
+  readonly att = new Samples(["hdg", "hdgT", "hdgErr", "gyro"] as const);
   /** ATTITUDE_TARGET body yaw rate. */
-  readonly tgt = new Samples(["rate"] as const, false);
+  readonly tgt = new Samples(["rate"] as const);
   /** SERVO_OUTPUT_RAW output 9 as a 0..1 throttle. */
-  readonly servo = new Samples(["u"] as const, false);
+  readonly servo = new Samples(["u"] as const);
   /** Lua diagnostics: trim, observer target throttle and commanded yaw rate. */
-  readonly diag = new Samples(["trim", "ueq", "rateLua"] as const, false);
+  readonly diag = new Samples(["trim", "ueq", "rateLua"] as const);
   /** Yaw rate PID: rad/s, controller terms and the command they sum to with the trim. */
   readonly pid = new Samples(
     ["rateDes", "rateAct", "rateErr", "ff", "p", "i", "d", "trim", "cmd"] as const,
-    true,
   );
-  readonly rpm = new Samples(["rpm"] as const, true);
-  readonly esc = new Samples(["amps"] as const, true);
+  readonly rpm = new Samples(["rpm"] as const);
+  readonly esc = new Samples(["amps"] as const);
   readonly events: YawEvent[] = [];
 
   armed = false;

@@ -1,0 +1,7 @@
+{
+  "extends": "../pyrightconfig.json",
+  "include": ["yaw_simulation", "tests"],
+  "extraPaths": ["..", "../linkhub_client/src"],
+  "venvPath": "..",
+  "venv": ".venv"
+}

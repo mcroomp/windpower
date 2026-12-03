@@ -47,7 +47,7 @@ use crate::{
     journal::{JournalError, JournalHandle},
     operations::MavlinkOperations,
     protocol::client::{PARAM_PACK_PATH, TransferObserver, TransferSummary, decode_param_pack},
-    records::{DiagnosticEvent, DiagnosticLevel, SCHEMA_VERSION, format_cursor, wall_time_ns},
+    records::{DiagnosticEvent, DiagnosticLevel, SCHEMA_VERSION, format_cursor},
     transfer::TransferState,
 };
 
@@ -94,6 +94,7 @@ const VIDEO_FINALIZE_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct ExperimentConfig {
     pub directory: PathBuf,
     pub camera: Option<CameraConfig>,
+    pub time_synchronizer: Arc<dyn crate::clock::TimeSynchronizer>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -177,6 +178,8 @@ pub struct ActiveExperiment {
     pub description: String,
     pub run_id: Uuid,
     pub started_at_ns: u64,
+    pub elapsed_ns: u64,
+    pub clock_sync: crate::clock::ClockSynchronization,
     pub start_cursor: String,
     pub directory: PathBuf,
     /// The client's telemetry profile when it started the experiment.
@@ -188,6 +191,8 @@ pub struct ActiveExperiment {
     onboard_logs_at_start: Result<Vec<(u16, u32)>, String>,
     #[serde(skip)]
     start_sequence: u64,
+    #[serde(skip)]
+    started_instant: Instant,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -457,6 +462,7 @@ pub struct ExperimentStore {
     directory: PathBuf,
     journal: JournalHandle,
     snapshot_source: Option<Arc<dyn ExperimentVehicle>>,
+    time_synchronizer: Arc<dyn crate::clock::TimeSynchronizer>,
     active: Arc<Mutex<Option<ActiveExperiment>>>,
     /// Serializes start/stop so a slow save cannot race a new start.
     operation: tokio::sync::Mutex<()>,
@@ -488,11 +494,13 @@ impl ExperimentStore {
         directory: PathBuf,
         journal: JournalHandle,
         snapshot_source: Option<Arc<dyn ExperimentVehicle>>,
+        time_synchronizer: Arc<dyn crate::clock::TimeSynchronizer>,
     ) -> Self {
         Self {
             directory,
             journal,
             snapshot_source,
+            time_synchronizer,
             active: Arc::new(Mutex::new(None)),
             operation: tokio::sync::Mutex::new(()),
             marker_sequence: Arc::new(AtomicU64::new(0)),
@@ -533,7 +541,7 @@ impl ExperimentStore {
             },
             recording,
             capture,
-            last_seen_ns: wall_time_ns(),
+            last_seen_ns: self.journal.now_ns(),
         };
         self.cameras
             .lock()
@@ -634,7 +642,7 @@ impl ExperimentStore {
                         file,
                         bytes: 0,
                         chunks: 0,
-                        updated_at_ns: wall_time_ns(),
+                        updated_at_ns: self.journal.now_ns(),
                         finished: false,
                     },
                     path,
@@ -649,7 +657,7 @@ impl ExperimentStore {
             if state.final_sequence == Some(sequence) && !state.info.finished {
                 state.info.bytes = finalize_video(&state.path).await?;
                 state.info.finished = true;
-                state.info.updated_at_ns = wall_time_ns();
+                state.info.updated_at_ns = self.journal.now_ns();
             }
             return Ok(state.info.clone());
         }
@@ -678,19 +686,23 @@ impl ExperimentStore {
         drop(file);
         state.info.bytes += data.len() as u64;
         state.info.chunks += 1;
-        state.info.updated_at_ns = wall_time_ns();
+        state.info.updated_at_ns = self.journal.now_ns();
         if last {
             state.final_sequence = Some(sequence);
             state.info.bytes = finalize_video(&state.path).await?;
             state.info.finished = true;
-            state.info.updated_at_ns = wall_time_ns();
+            state.info.updated_at_ns = self.journal.now_ns();
         }
         Ok(state.info.clone())
     }
 
     #[must_use]
     pub fn active(&self) -> Option<ActiveExperiment> {
-        self.lock_active().clone()
+        self.lock_active().clone().map(|mut active| {
+            active.elapsed_ns = u64::try_from(active.started_instant.elapsed().as_nanos())
+                .expect("experiment duration fits nanoseconds");
+            active
+        })
     }
 
     pub async fn start(
@@ -720,8 +732,20 @@ impl ExperimentStore {
         if let Some(active) = self.active() {
             return Err(ExperimentError::AlreadyRunning(active.name));
         }
+        let clock_sync = match self.time_synchronizer.synchronize().await {
+            Ok(sample) => {
+                let status = self.journal.clock().synchronize(&sample);
+                tracing::info!(?status, "experiment UTC synchronized");
+                status
+            }
+            Err(error) => {
+                tracing::warn!(%error, "experiment clock synchronization failed; arming and motor starts locked");
+                crate::clock::ClockSynchronization::Failed { error }
+            }
+        };
         let id = Uuid::new_v4();
-        let started_at_ns = wall_time_ns();
+        let started_instant = Instant::now();
+        let started_at_ns = self.journal.now_ns();
         let run_id = self.journal.run_id();
         let directory = self.directory.join(directory_name(id, name, started_at_ns));
         create_experiment_directory(
@@ -734,6 +758,7 @@ impl ExperimentStore {
                 run_id,
                 started_at_ns,
                 telemetry_profile,
+                &clock_sync,
             ),
         )
         .await?;
@@ -743,13 +768,18 @@ impl ExperimentStore {
         fields.insert("description".to_owned(), json!(description));
         fields.insert("directory".to_owned(), json!(directory));
         fields.insert("telemetry_profile".to_owned(), json!(telemetry_profile));
+        fields.insert("clock_sync".to_owned(), json!(clock_sync));
         let marker = self
             .journal
             .append_diagnostic(marker(
                 &self.journal,
                 &self.marker_sequence,
                 id,
-                DiagnosticLevel::Info,
+                if clock_sync.synchronized() {
+                    DiagnosticLevel::Info
+                } else {
+                    DiagnosticLevel::Warning
+                },
                 "experiment.started",
                 format!("Experiment {name:?} started"),
                 fields,
@@ -768,12 +798,15 @@ impl ExperimentStore {
             description: description.to_owned(),
             run_id,
             started_at_ns,
+            elapsed_ns: 0,
+            clock_sync,
             start_cursor: format_cursor(start_sequence),
             directory,
             telemetry_profile: telemetry_profile.map(str::to_owned),
             snapshot: SnapshotStatus::capturing(),
             onboard_logs_at_start: Err("not listed yet".to_owned()),
             start_sequence,
+            started_instant,
         };
         self.videos.lock().await.current = Some(VideoSession {
             experiment_id: id,
@@ -822,7 +855,7 @@ impl ExperimentStore {
         Ok(json!({
             "label": label,
             "cursor": format_cursor(record.sequence),
-            "elapsed_s": wall_time_ns().saturating_sub(experiment.started_at_ns) as f64 / 1e9,
+            "elapsed_s": experiment.started_instant.elapsed().as_secs_f64(),
         }))
     }
 
@@ -831,7 +864,7 @@ impl ExperimentStore {
     pub async fn stop(&self) -> Result<SavedExperiment, ExperimentError> {
         let _operation = self.operation.lock().await;
         let experiment = self.active().ok_or(ExperimentError::NotRunning)?;
-        let stopped_at_ns = wall_time_ns();
+        let stopped_at_ns = self.journal.now_ns();
         let mut fields = Map::new();
         fields.insert("experiment_id".to_owned(), json!(experiment.id));
         fields.insert("name".to_owned(), json!(experiment.name));
@@ -862,6 +895,8 @@ impl ExperimentStore {
                 "end_cursor": format_cursor(end_sequence),
                 "snapshot": experiment.snapshot,
                 "telemetry_profile": experiment.telemetry_profile,
+                "clock_sync": experiment.clock_sync,
+                "elapsed_ns": experiment.elapsed_ns,
             },
         });
         let record_count = self
@@ -980,7 +1015,7 @@ fn marker(
         source: "linkhub".to_owned(),
         source_instance: "linkhub-experiment".to_owned(),
         source_sequence: sequence.fetch_add(1, Ordering::Relaxed) + 1,
-        source_wall_time_ns: wall_time_ns(),
+        source_wall_time_ns: journal.now_ns(),
         source_monotonic_ns: None,
         sim_time_ns: None,
         sim_time_quality: None,
@@ -1006,8 +1041,15 @@ async fn record_snapshot(
     sequence: Arc<AtomicU64>,
 ) {
     let status = match &source {
-        Some(source) => capture_snapshot(source.as_ref(), &directory).await,
-        None => failed_snapshot(&directory, "no MAVLink link is configured".to_owned()).await,
+        Some(source) => capture_snapshot(source.as_ref(), &directory, journal.clock()).await,
+        None => {
+            failed_snapshot(
+                &directory,
+                "no MAVLink link is configured".to_owned(),
+                journal.clock(),
+            )
+            .await
+        }
     };
     let onboard_logs = match &source {
         Some(source) => source.list_onboard_logs().await,
@@ -1186,7 +1228,11 @@ fn snapshot_script_path(directory: &Path, name: &str) -> Result<PathBuf, String>
 
 /// Reads firmware, the packed parameter table and every Lua script, writing
 /// them and `snapshot.json` into `directory`.
-async fn capture_snapshot(source: &dyn ExperimentVehicle, directory: &Path) -> SnapshotStatus {
+async fn capture_snapshot(
+    source: &dyn ExperimentVehicle,
+    directory: &Path,
+    clock: &crate::clock::UtcClock,
+) -> SnapshotStatus {
     let mut status = SnapshotStatus::capturing();
     let result: Result<Map<String, Value>, String> = async {
         let firmware = source.read_firmware().await?;
@@ -1251,22 +1297,26 @@ async fn capture_snapshot(source: &dyn ExperimentVehicle, directory: &Path) -> S
     match result {
         Ok(details) => {
             status.state = SnapshotState::Complete;
-            status.completed_at_ns = Some(wall_time_ns());
+            status.completed_at_ns = Some(clock.now_ns());
             if let Err(error) = write_snapshot(directory, &status, details).await {
                 status.state = SnapshotState::Failed;
                 status.error = Some(error);
             }
             status
         }
-        Err(error) => failed_snapshot(directory, error).await,
+        Err(error) => failed_snapshot(directory, error, clock).await,
     }
 }
 
-async fn failed_snapshot(directory: &Path, error: String) -> SnapshotStatus {
+async fn failed_snapshot(
+    directory: &Path,
+    error: String,
+    clock: &crate::clock::UtcClock,
+) -> SnapshotStatus {
     let status = SnapshotStatus {
         state: SnapshotState::Failed,
         error: Some(error),
-        completed_at_ns: Some(wall_time_ns()),
+        completed_at_ns: Some(clock.now_ns()),
         ..SnapshotStatus::capturing()
     };
     if let Err(error) = write_snapshot(directory, &status, Map::new()).await {
@@ -1389,14 +1439,30 @@ fn details_text(
     run_id: Uuid,
     started_at_ns: u64,
     telemetry_profile: Option<&str>,
+    clock_sync: &crate::clock::ClockSynchronization,
 ) -> String {
     let description = if description.is_empty() {
         "(none)"
     } else {
         description
     };
+    let clock_detail = match clock_sync {
+        crate::clock::ClockSynchronization::Synchronized {
+            server,
+            offset_ns,
+            round_trip_ns,
+            ..
+        } => format!(
+            "synchronized with {server}; offset {:.3} milliseconds; round trip {:.3} milliseconds",
+            *offset_ns as f64 / 1e6,
+            *round_trip_ns as f64 / 1e6
+        ),
+        crate::clock::ClockSynchronization::Failed { error } => {
+            format!("FAILED: {error}; arming and motor starts locked")
+        }
+    };
     format!(
-        "Name: {name}\nStarted (UTC): {}\nExperiment ID: {id}\nLinkHub run ID: {run_id}\nTelemetry profile: {}\n\nWhat is being tested:\n{description}\n",
+        "Name: {name}\nStarted (UTC): {}\nExperiment ID: {id}\nLinkHub run ID: {run_id}\nTelemetry profile: {}\nClock: {clock_detail}\n\nWhat is being tested:\n{description}\n",
         utc_iso(started_at_ns),
         telemetry_profile.unwrap_or("(not reported)"),
     )
@@ -1527,12 +1593,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn synchronizes_before_recording_and_reports_a_later_failed_attempt() {
+        #[derive(Debug)]
+        struct Synchronizer(AtomicU64);
+
+        #[async_trait::async_trait]
+        impl crate::clock::TimeSynchronizer for Synchronizer {
+            async fn synchronize(&self) -> Result<crate::clock::TimeSample, String> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    crate::clock::TimeSynchronizer::synchronize(
+                        &crate::clock::tests::TestSynchronizer(Ok(5_000_000_000)),
+                    )
+                    .await
+                } else {
+                    Err("NTP query timed out".to_owned())
+                }
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let (journal, task) = JournalHandle::start(JournalConfig::for_directory(
+            temp.path().join("journal"),
+            Uuid::new_v4(),
+        ))
+        .await
+        .unwrap();
+        let source = Arc::new(Synchronizer(AtomicU64::new(0)));
+        let store = ExperimentStore::new(
+            temp.path().join("experiments"),
+            journal.clone(),
+            None,
+            source.clone(),
+        );
+        let before = journal.now_ns();
+        let first = store.start("Synchronized", "", None).await.unwrap();
+        assert!(first.clock_sync.synchronized());
+        assert!(first.started_at_ns >= before + 4_900_000_000);
+        assert!(settled_snapshot(&store).await.completed_at_ns.unwrap() >= first.started_at_ns);
+        journal.append(heartbeat(), None).await.unwrap();
+        let records = journal.records_after(0).await.unwrap();
+        assert!(
+            records
+                .iter()
+                .all(|record| record.ingest_time_ns >= first.started_at_ns)
+        );
+        let first_saved = store.stop().await.unwrap();
+        let first_log: Value =
+            serde_json::from_slice(&std::fs::read(first_saved.path).unwrap()).unwrap();
+        assert_eq!(
+            first_log["experiment"]["clock_sync"]["state"],
+            "synchronized"
+        );
+
+        let second = store.start("Failed sync", "", None).await.unwrap();
+        assert!(!second.clock_sync.synchronized());
+        assert!(second.started_at_ns >= first.started_at_ns);
+        assert!(
+            std::fs::read_to_string(second.directory.join(DETAILS_FILE))
+                .unwrap()
+                .contains("Clock: FAILED: NTP query timed out")
+        );
+        assert!(store.start("Overlap", "", None).await.is_err());
+        assert_eq!(source.0.load(Ordering::Relaxed), 2);
+        let mark = store.mark("recording still works").await.unwrap();
+        assert!(mark["elapsed_s"].as_f64().unwrap() < 5.0);
+        settled_snapshot(&store).await;
+        let saved = store.stop().await.unwrap();
+        let log: Value = serde_json::from_slice(&std::fs::read(saved.path).unwrap()).unwrap();
+        assert_eq!(log["experiment"]["clock_sync"]["state"], "failed");
+        assert_eq!(
+            log["experiment"]["clock_sync"]["error"],
+            "NTP query timed out"
+        );
+        assert_eq!(log["records"][0]["data"]["level"], "warning");
+        journal.shutdown().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn saves_only_the_experiment_window_and_rejects_overlap() {
         let temp = TempDir::new().expect("temp directory");
         let run_id = Uuid::new_v4();
         let config = JournalConfig::for_directory(temp.path().join("journal"), run_id);
         let (journal, task) = JournalHandle::start(config).await.expect("journal");
-        let store = ExperimentStore::new(temp.path().join("experiments"), journal.clone(), None);
+        let store = ExperimentStore::new(
+            temp.path().join("experiments"),
+            journal.clone(),
+            None,
+            Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
+        );
         journal.append(heartbeat(), None).await.expect("before");
 
         let started = store
@@ -1617,7 +1766,12 @@ mod tests {
         let temp = TempDir::new().expect("temp directory");
         let config = JournalConfig::for_directory(temp.path().join("journal"), Uuid::new_v4());
         let (journal, task) = JournalHandle::start(config).await.expect("journal");
-        let store = ExperimentStore::new(temp.path().join("experiments"), journal.clone(), None);
+        let store = ExperimentStore::new(
+            temp.path().join("experiments"),
+            journal.clone(),
+            None,
+            Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
+        );
         let started = store.start("Video", "", None).await.expect("start");
         let id = started.id;
         let webm = "video/webm;codecs=vp8,opus";
@@ -1876,7 +2030,12 @@ mod tests {
         let temp = TempDir::new().expect("temp directory");
         let config = JournalConfig::for_directory(temp.path().join("journal"), Uuid::new_v4());
         let (journal, task) = JournalHandle::start(config).await.expect("journal");
-        let store = ExperimentStore::new(temp.path().join("experiments"), journal.clone(), None);
+        let store = ExperimentStore::new(
+            temp.path().join("experiments"),
+            journal.clone(),
+            None,
+            Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
+        );
         let started = store.start("Invalid video", "", None).await.expect("start");
         let path = started.directory.join("video-phone.webm");
         for _ in 0..2 {
@@ -2036,7 +2195,8 @@ mod tests {
             logs: Mutex::new(Vec::new()),
         };
 
-        let snapshot = capture_snapshot(&vehicle, temp.path()).await;
+        let snapshot =
+            capture_snapshot(&vehicle, temp.path(), &crate::clock::UtcClock::default()).await;
         assert_eq!(snapshot.state, SnapshotState::Failed);
         assert!(
             snapshot.error.as_deref().is_some_and(|error| {
@@ -2075,6 +2235,7 @@ mod tests {
             temp.path().join("experiments"),
             journal.clone(),
             Some(vehicle.clone()),
+            Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
         );
         let started = store
             .start("Snapshot", "", Some("wifi"))

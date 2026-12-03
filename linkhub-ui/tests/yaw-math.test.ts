@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   columnBins,
-  dejitter,
   estimateLag,
   interpolateAt,
   lowerBound,
@@ -53,50 +52,6 @@ describe("twistAboutBodyZ", () => {
       ];
     };
     expect(twistAboutBodyZ(tilt(0.5), tilt(0.2))).toBeCloseTo(0.3, 9);
-  });
-});
-
-describe("dejitter", () => {
-  it("recovers the emission times of a stream delivered in bursts", () => {
-    // 100 Hz stream delivered in bursts of five: each frame arrives when the
-    // burst's last frame was emitted.
-    const emitted = Array.from({ length: 200 }, (_, index) => 10 + index * 0.01);
-    const arrivals = emitted.map((_, index) => emitted[Math.min(199, index - (index % 5) + 4)] as number);
-    const times = dejitter(arrivals);
-    times.forEach((time, index) => expect(time).toBeCloseTo(emitted[index] as number, 9));
-  });
-
-  it("is never later than the arrival and is monotonic", () => {
-    const arrivals = [0, 0.012, 0.019, 0.041, 0.043, 0.052, 0.07, 0.081];
-    const times = dejitter(arrivals);
-    times.forEach((time, index) => expect(time).toBeLessThanOrEqual((arrivals[index] as number) + 1e-12));
-    for (let index = 1; index < times.length; index += 1) {
-      expect(times[index] as number).toBeGreaterThan(times[index - 1] as number);
-    }
-  });
-
-  it("fits each side of a long pause separately", () => {
-    const first = Array.from({ length: 50 }, (_, index) => index * 0.01);
-    const second = Array.from({ length: 50 }, (_, index) => 5 + index * 0.01);
-    const times = dejitter([...first, ...second]);
-    times.forEach((time, index) => expect(time).toBeCloseTo([...first, ...second][index] as number, 9));
-  });
-
-  it("spreads frames delayed by a link stall back over the stall", () => {
-    // 100 Hz for 8 s; frames emitted during a 200 ms stall are delivered together at its end.
-    const emitted = Array.from({ length: 800 }, (_, index) => 20 + index * 0.01);
-    const arrivals = emitted.map((time) => (time >= 22 && time < 22.2 ? 22.2 : time));
-    const times = dejitter(arrivals);
-    times.forEach((time, index) => expect(Math.abs(time - (emitted[index] as number))).toBeLessThan(0.002));
-    // The raw arrivals leave a hole there; the recovered times do not.
-    const largestGap = Math.max(...times.slice(1).map((time, index) => time - (times[index] as number)));
-    expect(largestGap).toBeLessThan(0.02);
-  });
-
-  it("leaves a steady stream alone and tolerates tiny inputs", () => {
-    dejitter([0, 0.1, 0.2, 0.3]).forEach((time, index) => expect(time).toBeCloseTo(index * 0.1, 9));
-    expect(dejitter([])).toEqual([]);
-    expect(dejitter([4])).toEqual([4]);
   });
 });
 

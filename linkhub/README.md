@@ -264,11 +264,11 @@ Routes come from `linkhub\src\http.rs`.
 | `/v1/motor/connect` | `POST` | Connect an exact `device_id`, safely stopping any previous connection; leaves the motor off. |
 | `/v1/motor/stop` | `POST` | Optional Bluetooth motor stop command. |
 | `/v1/motor/reconnect` | `POST` | Reconnect the selected motor, or the first matching device if none has been selected; leaves it off. |
-| `/v1/experiment` | `GET` | The active experiment, including its `snapshot` status, or `{"active": null}`. |
-| `/v1/experiment/start` | `POST` | Start an experiment: `{"name": "...", "description": "..."}`, then capture parameters, Lua scripts and firmware into its directory in the background (see [Experiments](../design/linkhub.md#experiments)). Returns 409 `experiment_running` if one is active. |
+| `/v1/experiment` | `GET` | The active experiment, including `clock_sync`, monotonic `elapsed_ns` and `snapshot` status, or `{"active": null}`. |
+| `/v1/experiment/start` | `POST` | Start an experiment: `{"name": "...", "description": "..."}`. Synchronize LinkHub UTC, then capture parameters, Lua scripts and firmware in the background. Failed synchronization warns and locks browser/CLI arming and motor starts without preventing recording (see [Experiments](../design/linkhub.md#experiments)). Returns 409 `experiment_running` if one is active. |
 | `/v1/experiment/stop` | `POST` | End the active experiment and save its journal window as `mavlog.json` in the experiment directory, then download new onboard logs there in the background. Returns the path and record count; 409 `experiment_not_running` otherwise. |
 | `/v1/experiment/mark` | `POST` | Journal a labelled segment boundary: `{"label": "..."}`. Returns 400 `invalid_mark` for an empty or over-long label; 409 `experiment_not_running` otherwise. |
-| `/v1/camera` | `GET` | Phone camera URL and QR code SVG, connected phones, and recordings received for the active experiment. |
+| `/v1/camera` | `GET` | Phone camera URL and QR code SVG, connected phones, recordings received for the active experiment, and server `now_ns` for freshness checks. |
 | `/v1/camera/{device}/heartbeat` | `POST` | Phone camera registration: `{"label": "...", "recording": <experiment id or null>}`. Returns `{"active": ...}`. |
 | `/v1/camera/{device}` | `DELETE` | Remove a phone camera registration. Returns `{"removed": bool}`. |
 | `/v1/experiment/{id}/video/{stream}` | `POST` | Append chunk `?seq=N[&final=true]` of a phone recording (body is the video bytes, `Content-Type` `video/webm` or `video/mp4`). |
@@ -351,20 +351,15 @@ uses `"time_column": "_time"`; malformed clock values reject the batch.
 See [CSV timing semantics](../design/linkhub.md#configured-csv-feeds) for
 per-batch acquisition-time estimation and clock-discontinuity handling.
 
-On the ESP32 servo interface (port **88**), set **CSVStorageURL** to
-`http://<LinkHub-LAN-IP>:8999/v1/csv`. The firmware appends `?filename=...`
+On the ESP32 sensor interface (port **88**), set `csv.destination` to
+`http://<LinkHub-LAN-IP>:8999/v1/csv` using its
+[configuration API or web page](../loadcell/README.md#configuration-and-csv).
+The firmware appends `?filename=...`
 and sends raw CSV in POST bodies with `Content-Type: text/csv`.
 Allow inbound HTTP from the ESP32 through the host firewall; do not enter
-`localhost` or `0.0.0.0` as its destination. Changing this setting requests a
-new CSV file; it does not command servo motion.
-
-For the investigated device, configuration can be sent explicitly:
-
-```powershell
-curl.exe --get "http://192.168.9.122:88/create_new_csv" `
-  --data-urlencode "url=http://<LinkHub-LAN-IP>:8999/v1/csv"
-curl.exe "http://127.0.0.1:8999/v1/csv"
-```
+`localhost` or `0.0.0.0` as its destination. Configuration changes do not rotate
+files or command motion; see the sensor owner documentation for explicit
+rotation and pending-batch handling.
 
 `GET /v1/csv` returns `available`, ordered output-field names in `columns`,
 `rows_received` (newly accepted rows since service startup), `latest`, and

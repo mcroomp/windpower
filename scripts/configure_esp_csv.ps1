@@ -21,42 +21,47 @@ finally {
 
 $target = "http://${localAddress}:${HttpPort}/v1/csv"
 
-function Get-CsvDestination {
-    $page = Invoke-WebRequest -UseBasicParsing -Uri ([uri]::new($DeviceUrl, '/')) -TimeoutSec 15
-    $match = [regex]::Match(
-        $page.Content,
-        '<input\b[^>]*\bid=[''"]CSVStorageURL[''"][^>]*\bvalue=[''"]([^''"]*)[''"]'
-    )
-    if (-not $match.Success) {
-        throw 'ESP configuration page did not contain the CSV destination.'
+function Test-FourInputs($config) {
+    foreach ($name in @('A', 'B')) {
+        $inputs = @($config.amplifiers.$name.inputs)
+        if ($inputs.Count -ne 2 -or
+                $inputs[0].channel -ne 'A' -or $inputs[0].gain -ne 64 -or
+                $inputs[1].channel -ne 'B' -or $inputs[1].gain -ne 32) {
+            return $false
+        }
     }
-    return [Net.WebUtility]::HtmlDecode($match.Groups[1].Value)
+    return $true
 }
 
-if ((Get-CsvDestination) -ne $target) {
-    $commandUrl = [uri]::new($DeviceUrl, '/create_new_csv').AbsoluteUri +
-        '?url=' + [uri]::EscapeDataString($target)
-    Invoke-WebRequest -UseBasicParsing -Uri $commandUrl -TimeoutSec 15 | Out-Null
+$configUrl = [uri]::new($DeviceUrl, '/api/config')
+$config = Invoke-RestMethod -Uri $configUrl -TimeoutSec 15
+$patch = @{}
+if ($config.csv.destination -ne $target) {
+    $patch.csv = @{ destination = $target }
 }
 else {
     Write-Host '[INFO] ESP CSV destination is already correct; preserving its current file and pending samples.'
 }
 
-if ((Get-CsvDestination) -ne $target) {
-    throw "ESP CSV destination read-back did not match $target."
+if (-not (Test-FourInputs $config)) {
+    $inputs = @(@{ channel = 'A'; gain = 64 }, @{ channel = 'B'; gain = 32 })
+    $patch.amplifiers = @{ A = @{ inputs = $inputs }; B = @{ inputs = $inputs } }
 }
 
-$modeUrl = [uri]::new($DeviceUrl, '/set_hx711').AbsoluteUri + '?mode=4'
-$modeResponse = Invoke-WebRequest -UseBasicParsing -Uri $modeUrl -TimeoutSec 15
-if ($modeResponse.StatusCode -ne 202 -or
-        ($modeResponse.Content | ConvertFrom-Json).requested_mode -ne 4) {
-    throw 'ESP did not accept four-input capture mode.'
+if ($patch.Count -gt 0) {
+    $body = $patch | ConvertTo-Json -Depth 6 -Compress
+    Invoke-RestMethod -Uri $configUrl -Method Patch -ContentType 'application/json' `
+        -Body $body -TimeoutSec 15 | Out-Null
 }
-$status = Invoke-RestMethod -Uri ([uri]::new($DeviceUrl, '/hx711')) -TimeoutSec 15
-if ($status.requested_mode -ne 4) {
-    throw 'ESP four-input capture mode read-back did not match.'
+
+$config = Invoke-RestMethod -Uri $configUrl -TimeoutSec 15
+if ($config.csv.destination -ne $target) {
+    throw "ESP CSV destination read-back did not match $target."
+}
+if (-not (Test-FourInputs $config)) {
+    throw 'ESP four-input configuration read-back did not match.'
 }
 
 Write-Host "[INFO] Verified ESP CSV destination: $target"
-Write-Host '[INFO] Verified ESP capture mode: 4 inputs (A1, A2, B1, B2).'
-Write-Host '[INFO] Destination and capture mode remain configured after LinkHub stops. Motion and sample interval are unchanged.'
+Write-Host '[INFO] Verified ESP requested inputs: A1/B1 (gain 64), A2/B2 (gain 32).'
+Write-Host '[INFO] Settings persist after LinkHub stops. File, settling, and sample interval are unchanged.'

@@ -260,6 +260,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         address: advertised_address,
                         https_port,
                     }),
+                    time_synchronizer: std::sync::Arc::new(
+                        linkhub::clock::NtpSynchronizer::default(),
+                    ),
                 }),
                 static_dir,
                 no_cache,

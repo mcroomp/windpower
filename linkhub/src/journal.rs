@@ -19,7 +19,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::records::{DiagnosticEvent, JournalRecord, RecordPayload, SimClock, SimTimeQuality};
+use crate::records::{
+    DiagnosticEvent, JournalRecord, MavlinkFrame, RecordPayload, SimClock, SimTimeQuality,
+};
 
 // Chunk file layout: magic, min ingest ns (u64 LE), max ingest ns (u64 LE),
 // then the MessagePack `Chunk`. The time header lets range reads skip files
@@ -165,6 +167,7 @@ pub struct AppendResult {
 enum Command {
     Append {
         payload: RecordPayload,
+        ingest_time_ns: u64,
         correlation_id: Option<Uuid>,
         time_boot_ms: Option<u64>,
         reply: oneshot::Sender<Result<AppendResult, JournalError>>,
@@ -200,6 +203,7 @@ pub struct JournalRead {
 #[derive(Clone)]
 pub struct JournalHandle {
     run_id: Uuid,
+    clock: crate::clock::UtcClock,
     sender: mpsc::Sender<Command>,
     live: broadcast::Sender<Arc<JournalRecord>>,
     tail: Arc<AtomicU64>,
@@ -215,6 +219,7 @@ impl JournalHandle {
         let tail = Arc::new(AtomicU64::new(index.tail()));
         let handle = Self {
             run_id: config.run_id,
+            clock: crate::clock::UtcClock::default(),
             sender,
             live: live.clone(),
             tail: Arc::clone(&tail),
@@ -226,6 +231,16 @@ impl JournalHandle {
     #[must_use]
     pub const fn run_id(&self) -> Uuid {
         self.run_id
+    }
+
+    #[must_use]
+    pub fn clock(&self) -> &crate::clock::UtcClock {
+        &self.clock
+    }
+
+    #[must_use]
+    pub fn now_ns(&self) -> u64 {
+        self.clock.now_ns()
     }
 
     #[must_use]
@@ -243,7 +258,7 @@ impl JournalHandle {
         correlation_id: Option<Uuid>,
     ) -> Result<u64, JournalError> {
         Ok(self
-            .append_record(payload, correlation_id, None)
+            .append_record(payload, correlation_id, None, self.now_ns())
             .await?
             .sequence)
     }
@@ -255,7 +270,24 @@ impl JournalHandle {
         time_boot_ms: u64,
     ) -> Result<u64, JournalError> {
         Ok(self
-            .append_record(payload, correlation_id, Some(time_boot_ms))
+            .append_record(payload, correlation_id, Some(time_boot_ms), self.now_ns())
+            .await?
+            .sequence)
+    }
+
+    pub async fn append_received_frame(
+        &self,
+        frame: MavlinkFrame,
+        received_time_ns: u64,
+        time_boot_ms: Option<u64>,
+    ) -> Result<u64, JournalError> {
+        Ok(self
+            .append_record(
+                RecordPayload::MavlinkFrame(frame),
+                None,
+                time_boot_ms,
+                received_time_ns,
+            )
             .await?
             .sequence)
     }
@@ -274,11 +306,13 @@ impl JournalHandle {
         payload: RecordPayload,
         correlation_id: Option<Uuid>,
         time_boot_ms: Option<u64>,
+        ingest_time_ns: u64,
     ) -> Result<AppendResult, JournalError> {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(Command::Append {
                 payload,
+                ingest_time_ns,
                 correlation_id,
                 time_boot_ms,
                 reply,
@@ -300,6 +334,7 @@ impl JournalHandle {
             RecordPayload::Diagnostic(Box::new(event)),
             correlation_id,
             None,
+            self.now_ns(),
         )
         .await
     }
@@ -415,6 +450,7 @@ async fn run_journal(
                 match command {
                     Command::Append {
                         payload,
+                        ingest_time_ns,
                         correlation_id,
                         time_boot_ms,
                         reply,
@@ -454,6 +490,7 @@ async fn run_journal(
                         sim_clock = record_clock;
                         let record = JournalRecord::new(
                             sequence,
+                            ingest_time_ns,
                             correlation_id,
                             record_clock,
                             payload,
@@ -736,6 +773,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preserves_frame_receipt_times_through_flush_and_reopen() {
+        let temp = TempDir::new().expect("temp directory");
+        let config = JournalConfig::for_directory(temp.path(), Uuid::new_v4());
+        let (journal, task) = JournalHandle::start(config.clone()).await.expect("journal");
+        journal
+            .append_received_frame(frame(), 123_456_789, Some(250))
+            .await
+            .expect("stamped frame");
+        journal
+            .append_received_frame(frame(), 123_456_999, None)
+            .await
+            .expect("unstamped frame");
+        let records = journal.records_after(0).await.expect("live records");
+        assert_eq!(records[0].ingest_time_ns, 123_456_789);
+        assert_eq!(records[1].ingest_time_ns, 123_456_999);
+        assert_eq!(records[0].sim_clock.time_boot_ms, Some(250));
+        assert_eq!(records[0].sim_clock.quality, Some(SimTimeQuality::Exact));
+        assert_eq!(
+            records[1].sim_clock.quality,
+            Some(SimTimeQuality::LastObserved)
+        );
+        assert_eq!(records[0].to_api_value()["ingest_time_ns"], 123_456_789_u64);
+        journal.shutdown().await.expect("shutdown");
+        task.await.expect("journal task");
+        let (journal, task) = JournalHandle::start(config)
+            .await
+            .expect("reopened journal");
+        assert_eq!(
+            journal.records_after(0).await.expect("saved records"),
+            records
+        );
+        journal.shutdown().await.expect("shutdown");
+        task.await.expect("journal task");
+    }
+
+    #[tokio::test]
     async fn stamps_records_with_epoch_clock_watermarks() {
         let temp = TempDir::new().expect("temp directory");
         let run_id = Uuid::new_v4();
@@ -913,13 +986,13 @@ mod tests {
         let mut index = ChunkIndex::default();
         // Chunk 3 was recorded after a backward wall-clock step.
         for (sequence, ingest_time_ns) in [(1, 10), (2, 30), (3, 20)] {
-            let mut record = JournalRecord::new(
+            let record = JournalRecord::new(
                 sequence,
+                ingest_time_ns,
                 None,
                 SimClock::default(),
                 RecordPayload::MavlinkFrame(frame()),
             );
-            record.ingest_time_ns = ingest_time_ns;
             flush_pending(&config, &mut vec![record], &mut index)
                 .await
                 .expect("seed chunk");

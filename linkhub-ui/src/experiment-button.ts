@@ -83,7 +83,7 @@ export class ExperimentButton {
     let text: string;
     let state: "start" | "stop" | "stopping";
     if (active && stage === "running") {
-      text = `■ Stop  ${formatElapsed(Date.now() - active.started_at_ns / 1e6)}`;
+      text = `■ Stop  ${formatElapsed(this.experiment.elapsedMilliseconds)}`;
       state = "stop";
     } else if (stage !== "idle" && stage !== "running") {
       text = STAGE_LABELS[stage];

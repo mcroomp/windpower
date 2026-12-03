@@ -3,7 +3,8 @@ param(
     [string]$RepoRoot,
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[1-9][0-9]*$')]
-    [string]$NodeMajor
+    [string]$NodeMajor,
+    [switch]$InstallOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,6 +27,13 @@ $arch = switch ($architecture) {
 
 $staging = Join-Path $RepoRoot ("tmp\node-setup-" + [guid]::NewGuid().ToString('N'))
 try {
+    if ($InstallOnly -and (Test-Path $node) -and (Test-Path $npm)) {
+        $version = & $node --version
+        if ($LASTEXITCODE -eq 0 -and $version -match "^v$NodeMajor\.\d+\.\d+$") {
+            Write-Host "[INFO] Reusing repository-local Node.js $version"
+            exit 0
+        }
+    }
     Write-Host "[INFO] Checking for repository-local Node.js $NodeMajor.x updates ..."
     $releases = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json' -TimeoutSec 30
     $release = $releases | Where-Object {

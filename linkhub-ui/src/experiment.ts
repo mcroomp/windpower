@@ -82,6 +82,11 @@ function snapshotProblem(active: ExperimentInfo): string | null {
   }
 }
 
+function clockProblem(active: ExperimentInfo): string | null {
+  return active.clock_sync.state === "failed"
+    ? `NTP synchronization failed: ${active.clock_sync.error}` : null;
+}
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -94,6 +99,7 @@ function message(error: unknown): string {
  */
 export class ExperimentController {
   private current: ExperimentInfo | null = null;
+  private elapsedReference = { milliseconds: 0, at: 0 };
   private currentStage: ExperimentStage = "idle";
   private stopping: Promise<SavedExperiment> | null = null;
   private starting = false;
@@ -129,6 +135,11 @@ export class ExperimentController {
     return this.current;
   }
 
+  get elapsedMilliseconds(): number {
+    return this.current
+      ? this.elapsedReference.milliseconds + this.timing.now() - this.elapsedReference.at : 0;
+  }
+
   /** True while an experiment is active and not being stopped. */
   get running(): boolean {
     return this.current !== null && this.currentStage === "running";
@@ -140,6 +151,7 @@ export class ExperimentController {
 
   get motorLeaseExperimentId(): string | null {
     return this.running && !this.stopping && this.current?.snapshot.state === "complete"
+      && this.current.clock_sync.state === "synchronized"
       ? this.current.id : null;
   }
 
@@ -285,7 +297,7 @@ export class ExperimentController {
     if (!active || generation !== this.generation || !this.running || this.stopping) {
       throw new Error(`${action} refused: start an experiment first`);
     }
-    const problem = snapshotProblem(active) ?? (this.video.state === "ready" ? null : this.video.detail);
+    const problem = clockProblem(active) ?? snapshotProblem(active) ?? (this.video.state === "ready" ? null : this.video.detail);
     if (problem) throw new Error(`${action} refused: ${problem}`);
   }
 
@@ -420,6 +432,16 @@ export class ExperimentController {
     }
   }
 
+  private reportClock(active: ExperimentInfo): void {
+    const sync = active.clock_sync;
+    if (sync.state === "failed") {
+      this.write(`NTP synchronization failed; arming and motor starts locked: ${sync.error}`, "error");
+    } else {
+      this.write(`NTP synchronized with ${sync.server}: offset ${(sync.offset_ns / 1e6).toFixed(3)} milliseconds; `
+        + `round trip ${(sync.round_trip_ns / 1e6).toFixed(3)} milliseconds`);
+    }
+  }
+
   private reportVideo(): void {
     if (this.video.state === "failed") {
       this.write(`Video check failed; arming and motor starts locked: ${this.video.detail}`, "error");
@@ -441,11 +463,17 @@ export class ExperimentController {
       this.videoDeadline = this.timing.now() + this.timing.recordingTimeoutMs;
       if (this.current || !active) this.cameraBaseline = null;
     }
+    if (active && active !== this.current) {
+      this.elapsedReference = { milliseconds: active.elapsed_ns / 1e6, at: this.timing.now() };
+    }
     this.current = active;
     this.currentStage = stage;
     if (active && stage === "running") {
       if (changedExperiment || snapshotChanged) this.reportSnapshot(active);
-      if (changedExperiment) this.reportVideo();
+      if (changedExperiment) {
+        this.reportClock(active);
+        this.reportVideo();
+      }
     }
     if (changed) for (const listener of this.listeners) listener();
   }
