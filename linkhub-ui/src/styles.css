@@ -423,6 +423,19 @@ h2 {
   container-type: size;
 }
 
+.blade-trail-legend {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  padding: 2px 14px 6px;
+  color: #c4cbd0;
+  font-size: 10px;
+}
+
+.trail-leading { color: #ff626b; }
+.trail-trailing { color: #69b1ff; }
+
 .scene-panel {
   display: flex;
   flex-direction: column;

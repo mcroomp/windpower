@@ -937,6 +937,16 @@ plus the azimuth-dependent cyclic harmonic used by
 The mesh, outline, blade-identification dots and tip crosses feather together;
 housings and hub structure remain rigid.
 
+One blade's chordwise tip-cross ends leave thin fading ribbons: red for the
+leading-edge side and blue for the trailing-edge side. Collective separates
+the rings vertically; cyclic adds a once-per-turn height variation. A faint
+grey ring marks the neutral plane. Samples retain their historical pitch in
+the non-spinning hub frame, so vehicle motion does not draw unrelated tracks.
+History is sampled every two degrees, limited to one revolution and four
+seconds, and fades with age. It fades away when stopped and clears on missing
+pitch data, disconnect/reconnect, generation changes or tab hiding. These
+trails use the same inferred blade-pitch scale, with no angular exaggeration.
+
 Calibration is read from the vehicle on connection/reconnection and generation
 changes, with subsequent `PARAM_VALUE` updates applied live. The synthetic demo
 uses the same path against its editable local parameter map; the experiment

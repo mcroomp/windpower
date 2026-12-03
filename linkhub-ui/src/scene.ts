@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { buildAirframe, updateRotorPose } from "./airframe";
+import { BladePitchTrails } from "./blade-pitch-trails";
 import { fitRotorCamera } from "./rotor-framing";
 import type { MessageRecord, ParameterResult } from "./types";
 import type { TelemetryStore } from "./telemetry";
@@ -16,6 +17,7 @@ export class VehicleScene {
   private readonly renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   private readonly vehicle = new THREE.Group();
   private readonly airframe = buildAirframe();
+  private readonly bladeTrails = new BladePitchTrails(this.airframe);
   private readonly targetArrow = new THREE.ArrowHelper(
     new THREE.Vector3(0, 1, 0),
     new THREE.Vector3(),
@@ -165,16 +167,19 @@ export class VehicleScene {
   }
 
   private buildVehicle(): void {
+    this.airframe.root.add(this.bladeTrails.group);
     this.vehicle.add(this.airframe.root);
   }
 
   private reset(): void {
     this.motion.reset();
+    this.dirty = this.bladeTrails.clear() || this.dirty;
     this.swashError = null;
   }
 
   private onVisibilityChange = (): void => {
     cancelAnimationFrame(this.animation);
+    this.dirty = this.bladeTrails.clear() || this.dirty;
     if (!document.hidden) {
       this.previousFrame = performance.now();
       this.animate();
@@ -213,12 +218,12 @@ export class VehicleScene {
       this.vehicle.position.copy(this.motion.position);
       changed = true;
     }
-    this.spin = (
-      this.spin
-      + this.motion.rotorRpm * 2 * Math.PI / 60 * elapsed
-    )
-      % (2 * Math.PI);
+    const spinDelta = this.motion.rotorRpm * 2 * Math.PI / 60 * elapsed;
+    this.spin = (this.spin + spinDelta) % (2 * Math.PI);
     changed = updateRotorPose(this.airframe, this.spin, this.motion.bladePitch) || changed;
+    changed = this.bladeTrails.update(
+      this.spin, spinDelta, this.motion.bladePitch, now / 1_000,
+    ) || changed;
     if (fitRotorCamera(this.camera, this.airframe.rotor)) {
       changed = true;
     }
