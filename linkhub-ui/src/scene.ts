@@ -1,11 +1,13 @@
 import * as THREE from "three";
-import { buildAirframe } from "./airframe";
+import { buildAirframe, updateBladePitch } from "./airframe";
+import { fitRotorCamera } from "./rotor-framing";
+import { swashControlPositions, type SwashControlPositions } from "./swashplate";
 import type { TelemetryStore } from "./telemetry";
-import { VehicleMotion } from "./vehicle-motion";
+import type { MessageRecord } from "./types";
+import { numberField, VehicleMotion } from "./vehicle-motion";
 import type { TargetDirectionError } from "./vehicle-motion";
 
 export interface VehicleSceneOptions {
-  followVehicle?: boolean;
   groundHeight?: number;
 }
 
@@ -29,6 +31,7 @@ export class VehicleScene {
   private dirty = true;
   private observer: ResizeObserver;
   private readonly motion = new VehicleMotion();
+  private swash: SwashControlPositions | null = null;
   private readonly targetOrigin = new THREE.Vector3();
   private readonly rotorAxis = new THREE.Vector3();
   private readonly previousRotorAxis = new THREE.Vector3(0, 1, 0);
@@ -37,7 +40,7 @@ export class VehicleScene {
   constructor(
     private readonly container: HTMLElement,
     telemetry: TelemetryStore,
-    private readonly options: VehicleSceneOptions = {},
+    options: VehicleSceneOptions = {},
   ) {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -81,20 +84,20 @@ export class VehicleScene {
     this.observer.observe(container);
     this.resize();
     this.unsubscribe = [
-      telemetry.onRecord((record) => this.motion.accept(record, performance.now())),
-      telemetry.onGeneration(() => this.motion.reset()),
+      telemetry.onRecord((record) => this.accept(record)),
+      telemetry.onGeneration(() => this.reset()),
       telemetry.onConnection((connected) => {
         if (!connected) {
-          this.motion.reset();
+          this.reset();
         }
       }),
     ];
     for (const message of [
-      "ATTITUDE_QUATERNION", "LOCAL_POSITION_NED", "ATTITUDE_TARGET", "RPM",
+      "ATTITUDE_QUATERNION", "LOCAL_POSITION_NED", "ATTITUDE_TARGET", "RPM", "SERVO_OUTPUT_RAW",
     ]) {
       const record = telemetry.get(message);
       if (record) {
-        this.motion.accept(record, performance.now());
+        this.accept(record);
       }
       const rotor = telemetry.get("NAMED_VALUE_FLOAT", "rx", "SIM_RPM");
       if (rotor) this.motion.accept(rotor, performance.now());
@@ -141,6 +144,23 @@ export class VehicleScene {
     this.vehicle.add(this.airframe.root);
   }
 
+  private accept(record: MessageRecord): void {
+    this.motion.accept(record, performance.now());
+    if (record.direction !== "rx" || record.message !== "SERVO_OUTPUT_RAW" || record.fields.port !== 0) {
+      return;
+    }
+    const servo1 = numberField(record, "servo1_raw");
+    const servo2 = numberField(record, "servo2_raw");
+    const servo3 = numberField(record, "servo3_raw");
+    this.swash = servo1 === null || servo2 === null || servo3 === null
+      ? null : swashControlPositions(servo1, servo2, servo3);
+  }
+
+  private reset(): void {
+    this.motion.reset();
+    this.swash = null;
+  }
+
   private onVisibilityChange = (): void => {
     cancelAnimationFrame(this.animation);
     if (!document.hidden) {
@@ -178,11 +198,7 @@ export class VehicleScene {
     }
     const positionChanged = this.vehicle.position.distanceToSquared(this.motion.position) > 1e-10;
     if (positionChanged) {
-      if (this.options.followVehicle) {
-        this.camera.position.add(this.motion.position).sub(this.vehicle.position);
-      }
       this.vehicle.position.copy(this.motion.position);
-      this.camera.lookAt(this.vehicle.position);
       changed = true;
     }
     this.spin = (
@@ -192,6 +208,12 @@ export class VehicleScene {
       % (2 * Math.PI);
     if (this.airframe.rotor.rotation.y !== this.spin) {
       this.airframe.rotor.rotation.y = this.spin;
+      changed = true;
+    }
+    if (updateBladePitch(this.airframe, this.swash)) {
+      changed = true;
+    }
+    if (fitRotorCamera(this.camera, this.airframe.rotor)) {
       changed = true;
     }
 

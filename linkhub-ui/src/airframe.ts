@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import type { SwashControlPositions } from "./swashplate";
 
 // Planform from simulation/rotor_definitions/beaupoil_2026.yaml. The remaining
 // dimensions are visual assumptions shared with viz3d/visualize_rotor_model.py.
@@ -30,6 +31,20 @@ const SIZE = {
   markRadius: ROTOR.chordM * 0.32,
   markInsetFromTip: 0.3,
   markLift: 0.0005,
+  tipCrossHalfLength: ROTOR.chordM,
+} as const;
+
+// Swept envelope includes blades and tip crosses at any feathering angle.
+export const ROTOR_BOUNDS = {
+  radius: Math.hypot(ROTOR.radiusM, Math.max(
+    Math.hypot(ROTOR.chordM / 2, SIZE.bladeThickness / 2),
+    SIZE.tipCrossHalfLength,
+  )),
+  halfHeight: Math.max(
+    SIZE.housingHeight / 2,
+    Math.hypot(ROTOR.chordM / 2, SIZE.bladeThickness / 2),
+    SIZE.tipCrossHalfLength,
+  ),
 } as const;
 
 const COLOR = {
@@ -54,7 +69,28 @@ const AXLE_TOP_M = 0.75;
 export interface Airframe {
   root: THREE.Group;
   rotor: THREE.Group;
+  blades: readonly THREE.Group[];
   textures: THREE.Texture[];
+}
+
+// Illustrative travel, shared with the normalized servo widgets, not calibrated blade degrees.
+const BLADE_DISPLAY_TRAVEL_RAD = Math.PI / 6;
+
+export function updateBladePitch(airframe: Airframe, controls: SwashControlPositions | null): boolean {
+  let changed = false;
+  airframe.blades.forEach((blade, index) => {
+    const azimuth = airframe.rotor.rotation.y + index * 2 * Math.PI / airframe.blades.length;
+    // Model +X is forward; a positive rotor azimuth turns toward model -Z (left).
+    const travel = controls === null ? 0 : controls.collectiveUpDown
+      + (controls.cyclicLeftRight * Math.cos(azimuth)
+        + controls.cyclicUpDown * Math.sin(azimuth)) / 2;
+    const pitch = travel * BLADE_DISPLAY_TRAVEL_RAD;
+    if (blade.rotation.x !== pitch) {
+      blade.rotation.x = pitch;
+      changed = true;
+    }
+  });
+  return changed;
 }
 
 function createInstrumentHubTexture(): THREE.DataTexture {
@@ -129,6 +165,7 @@ function createDisc(
 export function buildAirframe(): Airframe {
   const root = new THREE.Group();
   const rotor = new THREE.Group();
+  const blades: THREE.Group[] = [];
   rotor.position.y = ROTOR_HUB_HEIGHT_M;
   const texture = createInstrumentHubTexture();
 
@@ -155,6 +192,13 @@ export function buildAirframe(): Airframe {
   const bladeRoot = housingOuterRadius + SIZE.bladeLinkLength - SIZE.bladeLinkEmbed;
   const bladeGeometry = createBladeGeometry(bladeRoot, ROTOR.radiusM);
   const bladeEdges = new THREE.EdgesGeometry(bladeGeometry);
+  const tipCrossGeometry = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0, -SIZE.tipCrossHalfLength),
+    new THREE.Vector3(0, 0, SIZE.tipCrossHalfLength),
+    new THREE.Vector3(0, -SIZE.tipCrossHalfLength, 0),
+    new THREE.Vector3(0, SIZE.tipCrossHalfLength, 0),
+  ]);
+  const tipCrossMaterial = new THREE.LineBasicMaterial({ color: COLOR.structure });
   const housingGeometry = new THREE.BoxGeometry(
     SIZE.housingLength, SIZE.housingHeight, SIZE.housingWidth,
   );
@@ -172,7 +216,14 @@ export function buildAirframe(): Airframe {
     const arm = new THREE.Group();
     arm.rotation.y = angle;
 
-    arm.add(new THREE.Mesh(bladeGeometry, wood), new THREE.LineSegments(bladeEdges, woodEdge));
+    const blade = new THREE.Group();
+    blade.add(new THREE.Mesh(bladeGeometry, wood), new THREE.LineSegments(bladeEdges, woodEdge));
+    const tipCross = new THREE.LineSegments(tipCrossGeometry, tipCrossMaterial);
+    tipCross.name = "blade-tip-cross";
+    tipCross.position.x = ROTOR.radiusM;
+    blade.add(tipCross);
+    arm.add(blade);
+    blades.push(blade);
 
     const housingMesh = new THREE.Mesh(housingGeometry, housing);
     housingMesh.position.x = housingRadius;
@@ -203,7 +254,7 @@ export function buildAirframe(): Airframe {
           side * (SIZE.bladeThickness / 2 + SIZE.markLift),
           0,
         );
-        arm.add(mark);
+        blade.add(mark);
       }
     }
     rotor.add(arm);
@@ -272,5 +323,5 @@ export function buildAirframe(): Airframe {
   antennaArrow.name = "antenna-arrow";
   root.add(antennaArrow);
 
-  return { root, rotor, textures: [texture] };
+  return { root, rotor, blades, textures: [texture] };
 }

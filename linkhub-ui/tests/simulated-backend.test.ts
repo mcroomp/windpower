@@ -63,8 +63,17 @@ describe("interactive browser simulator", () => {
       await passive.adjust("collective", 1);
       await vi.advanceTimersByTimeAsync(2000);
       const attitude = eulerFromAttitudeQuaternion(telemetry.get("ATTITUDE_QUATERNION"));
-      expect(attitude?.roll).toBeCloseTo(5 * Math.PI / 180, 2);
-      expect(attitude?.pitch).toBeCloseTo(-5 * Math.PI / 180, 2);
+      expect(attitude?.roll).toBeCloseTo(0, 10);
+      expect(attitude?.pitch).toBeCloseTo(0, 10);
+      const diag = telemetry.get("DEBUG_FLOAT_ARRAY", "rx", "RAWES_DIAG")!;
+      expect(diagValue(diag, "OL_RSP")).toBeCloseTo(5 * Math.PI / 180, 5);
+      expect(diagValue(diag, "OL_PSP")).toBeCloseTo(-5 * Math.PI / 180, 5);
+      const servos = telemetry.get("SERVO_OUTPUT_RAW")!.fields;
+      const servo1 = Number(servos.servo1_raw);
+      const servo2 = Number(servos.servo2_raw);
+      const servo3 = Number(servos.servo3_raw);
+      expect(Math.abs(servo1 - servo2)).toBeGreaterThan(10);
+      expect(Math.abs((servo1 + servo2) / 2 - servo3)).toBeGreaterThan(10);
       expect(attitude?.yaw).toBeGreaterThan(0.03);
       expect(telemetry.get("ATTITUDE_TARGET")?.fields.thrust).toBeCloseTo(0.392, 3);
 

@@ -19,6 +19,19 @@ outside the 3D viewport, and continue updating from live telemetry.
 The scene's text overlay keeps only arming/mode, attitude, and motor/rotor RPM;
 swash, servo, and yaw-control details remain in their dedicated panels.
 
+The 3D rotor retains RPM-driven spin. Each blade separately feathers about its
+spanwise axis using live S1/S2/S3 collective and cyclic travel, sampled at its
+current azimuth relative to the stationary swashplate. A two-line cross centered
+at each blade tip rotates with its pitch to make feathering easier to see.
+The hub and supports do
+not tilt with the swash commands; vehicle attitude still follows its quaternion.
+Blade travel uses the same normalized, servo-derived coordinates as the compact
+instruments, with an illustrative 30-degree scale, not measured blade angles or
+a calibrated linkage model. Without swash telemetry the blades are shown unpitched.
+The camera automatically centers and fits the full swept rotor, including tip crosses, to the viewport,
+with 2% clearance at each edge. It refits on resize and attitude/position changes;
+using the swept envelope avoids zoom pulsing as the blades spin.
+
 ## CSVs pane
 
 The **CSVs** summary shows the latest raw **A1, A2, B1** values from the current file's recent
@@ -169,8 +182,11 @@ All experiment state and the bounded telemetry journal exist only in browser
 memory. Nothing is saved or downloaded; refreshing resets everything.
 Parameter writes and modes are local to the demo. Disarmed **Swash** setup also
 uses the normal controls. Motor commands have the same two-second renewable
-lease and five-second full-scale ramp as the real panel. Rotor inertia, attitude
-lag, speed-dependent vibration, swash outputs, and a simple yaw PID produce
+lease and five-second full-scale ramp as the real panel. The simulated bench
+restrains body roll/pitch: arrow keys change the production roll/pitch targets,
+producing sustained cyclic swash and individual blade feathering rather than
+tilting the whole vehicle to cancel the error. Yaw remains free to respond.
+Rotor inertia, speed-dependent vibration, swash outputs, and a simple yaw PID produce
 related telemetry instead of independent random curves. PID gain edits affect
 the synthetic response. Unsupported commands, inputs, and endpoints fail
 explicitly rather than pretending to perform calibration or reboot.
