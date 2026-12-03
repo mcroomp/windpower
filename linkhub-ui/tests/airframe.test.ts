@@ -1,10 +1,42 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { buildAirframe, ROTOR, ROTOR_BOUNDS, updateBladePitch } from "../src/airframe";
-import { swashControlPositions } from "../src/swashplate";
+import { buildAirframe, ROTOR, ROTOR_BOUNDS, updateRotorPose } from "../src/airframe";
 import { VehicleMotion } from "../src/vehicle-motion";
 
 describe("buildAirframe", () => {
+  it("feathers collective about each blade span, carrying the blade marks but not the housing", () => {
+    const airframe = buildAirframe();
+    const pitch = 0.2;
+    expect(updateRotorPose(airframe, 0, { rollRad: 0, pitchRad: 0, collectiveRad: pitch })).toBe(true);
+    for (const blade of airframe.blades) {
+      expect(blade.rotation.x).toBeCloseTo(pitch);
+      expect(blade.parent?.rotation.x).toBe(0);
+      const leadingEdge = new THREE.Vector3(1, 0, -ROTOR.chordM / 2).applyEuler(blade.rotation);
+      expect(leadingEdge.y).toBeGreaterThan(0);
+      expect(new THREE.Vector3(1, 0, 0).applyEuler(blade.rotation).toArray()).toEqual([1, 0, 0]);
+    }
+    const mark = airframe.rotor.getObjectByName("blade-mark-top")!;
+    expect(mark.parent).toBe(airframe.blades[0]);
+    expect(updateRotorPose(airframe, 0, { rollRad: 0, pitchRad: 0, collectiveRad: pitch })).toBe(false);
+    expect(updateRotorPose(airframe, 0, null)).toBe(true);
+    expect(airframe.blades.every((blade) => blade.rotation.x === 0)).toBe(true);
+  });
+
+  it("varies cyclic feathering with rotor azimuth while keeping collective on every blade", () => {
+    const airframe = buildAirframe();
+    const state = { rollRad: 0.1, pitchRad: 0.2, collectiveRad: 0.05 };
+    for (const [spin, expected] of [
+      [0, [0.25, 0.15, -0.15, -0.05]],
+      [Math.PI / 2, [0.15, -0.15, -0.05, 0.25]],
+    ] as const) {
+      updateRotorPose(airframe, spin, state);
+      airframe.blades.forEach((blade, index) => {
+        expect(blade.rotation.x).toBeCloseTo(expected[index]!);
+      });
+      expect(airframe.rotor.rotation.y).toBe(spin);
+    }
+  });
+
   it("keeps the rotor hub 0.35 m above the bay at the vehicle origin", () => {
     const { root, rotor } = buildAirframe();
     expect(root.position.toArray()).toEqual([0, 0, 0]);
@@ -64,7 +96,7 @@ describe("buildAirframe", () => {
 
   it("centers a two-line cross at each blade tip and feathers it with the blade", () => {
     const airframe = buildAirframe();
-    updateBladePitch(airframe, { cyclicLeftRight: 0.6, cyclicUpDown: -0.3, collectiveUpDown: 0.5 });
+    updateRotorPose(airframe, 0, { rollRad: 0.12, pitchRad: -0.06, collectiveRad: 0.1 });
     airframe.root.updateMatrixWorld(true);
     airframe.blades.forEach((blade) => {
       const cross = blade.getObjectByName("blade-tip-cross");
@@ -89,12 +121,12 @@ describe("buildAirframe", () => {
 
   it("feathers every blade equally for collective without moving the hub or supports", () => {
     const airframe = buildAirframe();
-    const controls = swashControlPositions(1767, 1767, 1767);
+    const pitch = { rollRad: 0, pitchRad: 0, collectiveRad: Math.PI / 12 };
     const supports = airframe.rotor.children.flatMap((arm) => arm.children)
       .filter((part) => !(part instanceof THREE.Group));
     airframe.root.updateMatrixWorld(true);
     const before = supports.map((part) => part.matrixWorld.clone());
-    expect(updateBladePitch(airframe, controls)).toBe(true);
+    expect(updateRotorPose(airframe, 0, pitch)).toBe(true);
     airframe.root.updateMatrixWorld(true);
     for (const blade of airframe.blades) {
       expect(blade.rotation.x).toBeCloseTo(Math.PI / 12, 10);
@@ -108,22 +140,21 @@ describe("buildAirframe", () => {
     });
     expect(airframe.rotor.getObjectByName("blade-mark-top")?.parent).toBe(airframe.blades[0]);
     expect(airframe.rotor.getObjectByName("blade-mark-bottom")?.parent).toBe(airframe.blades[0]);
-    expect(updateBladePitch(airframe, controls)).toBe(false);
+    expect(updateRotorPose(airframe, 0, pitch)).toBe(false);
   });
 
   it.each([
-    { cyclicLeftRight: 0.6, cyclicUpDown: 0, expected: [0.3, 0, -0.3, 0] },
-    { cyclicLeftRight: 0, cyclicUpDown: 0.6, expected: [0, 0.3, 0, -0.3] },
+    { rollRad: 0.1, pitchRad: 0, expected: [0, 0.1, 0, -0.1] },
+    { rollRad: 0, pitchRad: 0.1, expected: [0.1, 0, -0.1, 0] },
   ])("samples cyclic at each blade azimuth: $expected", ({ expected, ...cyclic }) => {
     const airframe = buildAirframe();
-    updateBladePitch(airframe, { ...cyclic, collectiveUpDown: 0.2 });
+    updateRotorPose(airframe, 0, { ...cyclic, collectiveRad: 0.2 });
     airframe.blades.forEach((blade, index) => {
-      expect(blade.rotation.x).toBeCloseTo((0.2 + expected[index]!) * Math.PI / 6, 10);
+      expect(blade.rotation.x).toBeCloseTo(0.2 + expected[index]!, 10);
     });
-    airframe.rotor.rotation.y = Math.PI / 2;
-    updateBladePitch(airframe, { ...cyclic, collectiveUpDown: 0.2 });
+    updateRotorPose(airframe, Math.PI / 2, { ...cyclic, collectiveRad: 0.2 });
     airframe.blades.forEach((blade, index) => {
-      expect(blade.rotation.x).toBeCloseTo((0.2 + expected[(index + 1) % 4]!) * Math.PI / 6, 10);
+      expect(blade.rotation.x).toBeCloseTo(0.2 + expected[(index + 1) % 4]!, 10);
     });
     expect(airframe.rotor.rotation.y).toBe(Math.PI / 2);
     expect(airframe.rotor.rotation.x).toBe(0);
@@ -140,10 +171,10 @@ describe("buildAirframe", () => {
     airframe.rotor.rotation.y = 0.7;
     const beforeAxis = axis();
     const beforeNormal = normal();
-    updateBladePitch(airframe, { cyclicLeftRight: 0.4, cyclicUpDown: -0.2, collectiveUpDown: 0.5 });
+    updateRotorPose(airframe, 0.7, { rollRad: 0.12, pitchRad: -0.06, collectiveRad: 0.2 });
     expect(axis().distanceTo(beforeAxis)).toBeLessThan(1e-10);
     expect(normal().distanceTo(beforeNormal)).toBeGreaterThan(0.1);
-    expect(updateBladePitch(airframe, null)).toBe(true);
+    expect(updateRotorPose(airframe, 0.7, null)).toBe(true);
     for (const part of airframe.blades) expect(part.rotation.x).toBe(0);
   });
 

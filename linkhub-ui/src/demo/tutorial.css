@@ -1,0 +1,91 @@
+.demo-tutorial {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  z-index: 30;
+  width: min(360px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 18px;
+  border: 1px solid #536c91;
+  border-radius: 12px;
+  background: #101b2c;
+  box-shadow: 0 12px 40px #0009;
+  color: #e8edf5;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.demo-tutorial > [aria-live] {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.demo-tutorial[data-horizontal="left"] { left: 16px; }
+.demo-tutorial[data-horizontal="right"] { right: 16px; }
+.demo-tutorial[data-vertical="top"] { top: 16px; }
+.demo-tutorial[data-vertical="bottom"] { bottom: 16px; }
+
+.demo-tutorial h2 {
+  margin-top: 6px;
+  font-size: 18px;
+}
+
+.demo-tutorial-description {
+  margin: 12px 0;
+}
+
+.demo-tutorial-description ul {
+  padding-left: 20px;
+}
+
+.demo-tutorial-description li + li {
+  margin-top: 6px;
+}
+
+.demo-tutorial code,
+.demo-tutorial kbd {
+  padding: 1px 4px;
+  border: 1px solid #536c91;
+  border-radius: 3px;
+  background: #080d16;
+}
+
+.demo-tutorial-hint {
+  flex-shrink: 0;
+  color: #aebdd2;
+  font-size: 11px;
+}
+
+.demo-tutorial-actions {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+@media (max-height: 600px) {
+  .demo-tutorial { padding: 12px; }
+  .demo-tutorial-hint { display: none; }
+  .demo-tutorial-actions { margin-top: 8px; }
+}
+
+.demo-tutorial button {
+  padding: 8px 12px;
+  border: 1px solid #536c91;
+  border-radius: 6px;
+  background: #182b44;
+  color: #e8edf5;
+  font: inherit;
+  cursor: pointer;
+}
+
+.demo-tutorial button:focus-visible {
+  outline: 2px solid #78b7ff;
+  outline-offset: 2px;
+}
+
+#app [data-demo-tutorial-target] {
+  outline: 3px solid #ff5164;
+  outline-offset: -3px;
+}

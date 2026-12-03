@@ -1,6 +1,53 @@
 import { describe, expect, it } from "vitest";
 
-import { decodeH3Swashplate, swashControlPositions, swashNeutralTrim, swashServoEnvelope, swashSweepTarget, validateSwashLimits, type SwashGeometry } from "../src/swashplate";
+import recording from "../src/demo/pumping-cycle.json";
+import { MavParamType } from "../src/generated/protocol";
+import { mavEnum } from "../src/mav";
+import { bladePitchCalibration, decodeH3ServoOutputs, decodeH3Swashplate, swashControlPositions, swashNeutralTrim, swashServoEnvelope, swashSweepTarget, validateSwashLimits, type SwashGeometry } from "../src/swashplate";
+
+describe("calibrated blade-pitch reconstruction", () => {
+  function parameters(overrides: Record<string, number> = {}) {
+    return new Map(Object.entries({ ...recording.parameters, ...overrides }).map(([name, value]) =>
+      [name, { name, value, type: mavEnum(MavParamType.REAL32) }]));
+  }
+
+  it("undoes trims, individual reversals, linearization and collective direction before the H3 inverse", () => {
+    const calibration = bladePitchCalibration(parameters({
+      H_COL_MIN: 1200, H_COL_MAX: 1557, H_SW_COL_DIR: 1, H_SW_LIN_SVO: 1,
+      SERVO1_TRIM: 1378, SERVO2_TRIM: 1401, SERVO3_TRIM: 1390,
+      SERVO1_REVERSED: 1, SERVO2_REVERSED: 0, SERVO3_REVERSED: 1,
+    }));
+    const decoded = decodeH3ServoOutputs(
+      [1118.187449209935, 1378.31591616124, 1150.4117295492076], calibration,
+    );
+    expect(decoded?.roll).toBeCloseTo(0.4, 10);
+    expect(decoded?.pitch).toBeCloseTo(-0.2, 10);
+    expect(decoded?.collective).toBeCloseTo(0.35, 10);
+    expect(calibration.minPitchRad).toBeCloseTo(-2 * Math.PI / 180);
+    expect(calibration.maxPitchRad).toBeCloseTo(12 * Math.PI / 180);
+  });
+
+  it("uses actual clipped servo outputs rather than reconstructing an unclipped demand", () => {
+    const decoded = decodeH3ServoOutputs([2000, 1000, 1500], bladePitchCalibration(parameters()));
+    expect(decoded?.roll).toBeCloseTo(1 / (0.9 * Math.sqrt(3) / 2));
+    expect(decoded?.pitch).toBeCloseTo(0);
+    expect(decoded?.collective).toBeCloseTo(0.5);
+  });
+
+  it("rejects missing, invalid and unsupported calibration instead of guessing blade pitch", () => {
+    const missing = parameters();
+    missing.delete("SERVO2_TRIM");
+    expect(() => bladePitchCalibration(missing)).toThrow("SERVO2_TRIM");
+    for (const [overrides, error] of [
+      [{ H_SW_TYPE: 0 }, "H3-120"],
+      [{ H_COL_ANG_MAX: -3 }, "H_COL_ANG_MIN"],
+      [{ SERVO1_FUNCTION: 36 }, "SERVO1_FUNCTION=33"],
+      [{ H_SW_COL_DIR: 2 }, "0 or 1"],
+    ] as const) {
+      expect(() => bladePitchCalibration(parameters(overrides))).toThrow(error);
+    }
+  });
+});
 
 describe("calculated H3-120 servo envelope", () => {
   function geometry(): SwashGeometry {

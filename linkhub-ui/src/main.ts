@@ -15,7 +15,7 @@ import { formatCopterMode } from "./modes";
 import { isArmed } from "./mav";
 import { PassiveController, type PassivePhase } from "./passive";
 import { VehicleScene } from "./scene";
-import { swashControlPositions } from "./swashplate";
+import { BLADE_PITCH_PARAMETERS, swashControlPositions } from "./swashplate";
 import { TelemetryStore } from "./telemetry";
 import {
   isTelemetryProfile,
@@ -93,7 +93,9 @@ const experimentButton = new ExperimentButton(
   experiment,
   write,
 );
-const scene = new VehicleScene(required<HTMLElement>("#scene"), telemetry, sceneOptions);
+const scene = new VehicleScene(
+  required<HTMLElement>("#scene"), telemetry, (message) => write(message, "error"), sceneOptions,
+);
 const csvPanel = new CsvPanel(
   required<HTMLElement>("#csv-panel"),
   api,
@@ -258,6 +260,12 @@ telemetry.onGeneration(() => {
   void yawPanel.refreshGains();
 });
 telemetry.onGeneration(() => wobbleModel.reset());
+let swashConfigurationEpoch = 0;
+telemetry.onGeneration(() => { void configureSceneSwash(); });
+telemetry.onConnection((connected) => {
+  if (connected) void configureSceneSwash();
+  else swashConfigurationEpoch += 1;
+});
 const disclosures = ([
   ["motor-panel", "Motor"], ["swash-panel", "Swash"], ["yaw-panel", "Yaw"],
   ["wobble-panel", "Wobble"], ["csv-panel", "CSVs"],
@@ -278,6 +286,17 @@ async function configureYawModel(): Promise<void> {
       `Yaw chart is using default servo range and yaw gain: ${error instanceof Error ? error.message : String(error)}`,
       "error",
     );
+  }
+}
+
+async function configureSceneSwash(): Promise<void> {
+  const epoch = ++swashConfigurationEpoch;
+  try {
+    const parameters = await api.getParameters(BLADE_PITCH_PARAMETERS);
+    if (epoch === swashConfigurationEpoch) scene.configureSwash(parameters);
+  } catch (error) {
+    if (epoch !== swashConfigurationEpoch) return;
+    write(`Blade pitch unavailable: ${error instanceof Error ? error.message : String(error)}`, "error");
   }
 }
 
@@ -326,6 +345,7 @@ await passive.reconcile().catch((error) => {
 motorPanel.open();
 swashPanel.open();
 void configureYawModel();
+void configureSceneSwash();
 yawRecorder.start();
 yawPanel.open();
 wobbleRecorder.start();

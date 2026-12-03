@@ -1,6 +1,8 @@
 import { LinkHubApi } from "./api";
 import { DemoBackend } from "./demo-backend";
 import { SimulatedBackend } from "./demo/simulated-backend";
+import { DemoTutorial } from "./demo/tutorial";
+import "./demo/tutorial.css";
 import recording from "./demo/pumping-cycle.json";
 import type { VehicleSceneOptions } from "./scene";
 
@@ -19,6 +21,7 @@ export function createLinkHubApi(): LinkHubApi {
     if (label) label.textContent = "RAWES / SYNTHETIC DEMO / NO HARDWARE / NOTHING SAVED";
     const hint = document.querySelector(".control-hint");
     if (hint) hint.textContent = 'Start an experiment, then enter "run passive". Motor connects off automatically; click Start to run it. Focus terminal for keys: arrows cyclic (bench holds body roll/pitch); ,/. yaw; -/= thrust.';
+    queueMicrotask(() => new DemoTutorial());
     return new LinkHubApi("", new SimulatedBackend().fetch);
   }
   document.title = "RAWES LinkHub / Recorded SITL pumping cycle";

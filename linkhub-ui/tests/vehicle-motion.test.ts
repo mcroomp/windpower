@@ -1,5 +1,8 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
+import recording from "../src/demo/pumping-cycle.json";
+import { MavParamType } from "../src/generated/protocol";
+import { mavEnum } from "../src/mav";
 import type { MessageRecord } from "../src/types";
 import { VehicleMotion } from "../src/vehicle-motion";
 
@@ -15,6 +18,63 @@ function pose(q: THREE.Quaternion): MessageRecord {
 }
 
 describe("VehicleMotion", () => {
+  function swashMotion() {
+    const motion = new VehicleMotion();
+    const parameters = new Map(Object.entries(recording.parameters).map(([name, value]) =>
+      [name, { name, value, type: mavEnum(MavParamType.REAL32) }]));
+    motion.configureSwash(parameters);
+    return { motion, parameters };
+  }
+
+  it("decodes fresh servo PWM into calibrated collective and cyclic blade angles", () => {
+    const { motion } = swashMotion();
+    motion.accept(record("SERVO_OUTPUT_RAW", {
+      port: 0, servo1_raw: 1610.884572681199, servo2_raw: 1299.115427318801, servo3_raw: 1590,
+    }), 0);
+    expect(motion.bladePitch?.rollRad).toBeCloseTo(0.4 * 0.3);
+    expect(motion.bladePitch?.pitchRad).toBeCloseTo(-0.2 * 0.3);
+    expect(motion.bladePitch?.collectiveRad).toBeCloseTo(5 * Math.PI / 180);
+    motion.accept(record("PARAM_VALUE", { param_id: "H_COL_ANG_MAX", param_value: 20 }), 10);
+    expect(motion.bladePitch?.collectiveRad).toBeCloseTo(9 * Math.PI / 180);
+  });
+
+  it("does not invent pitch before calibration, for another servo port or for invalid samples", () => {
+    const { motion, parameters } = swashMotion();
+    const servo = record("SERVO_OUTPUT_RAW", { port: 0, servo1_raw: 1500, servo2_raw: 1500, servo3_raw: 1500 });
+    motion.reset();
+    motion.accept(servo, 0);
+    expect(motion.bladePitch).toBeNull();
+    motion.configureSwash(parameters);
+    expect(motion.bladePitch?.collectiveRad).toBeCloseTo(5 * Math.PI / 180);
+    motion.reset();
+    motion.configureSwash(parameters);
+    motion.accept({ ...servo, direction: "tx" }, 0);
+    motion.accept(record("SERVO_OUTPUT_RAW", { ...servo.fields, port: 1 }), 0);
+    motion.accept(record("SERVO_OUTPUT_RAW", { ...servo.fields, servo2_raw: 0 }), 0);
+    motion.accept(record("SERVO_OUTPUT_RAW", { ...servo.fields, servo2_raw: NaN }), 0);
+    expect(motion.bladePitch).toBeNull();
+  });
+
+  it("smooths changing servo poses but clears stale and invalid calibration across reconnects", () => {
+    const { motion } = swashMotion();
+    const servo = (pwm: number) => record("SERVO_OUTPUT_RAW", { port: 0, servo1_raw: pwm, servo2_raw: pwm, servo3_raw: pwm });
+    motion.accept(servo(1000), 0);
+    motion.accept(servo(2000), 100);
+    motion.update(0.08, 180);
+    expect(motion.bladePitch?.collectiveRad).toBeCloseTo((-2 + 14 * (1 - Math.exp(-1))) * Math.PI / 180);
+    motion.update(0.1, 1200);
+    expect(motion.bladePitch).toBeNull();
+    motion.accept(servo(1500), 2000);
+    expect(motion.bladePitch?.collectiveRad).toBeCloseTo(5 * Math.PI / 180);
+    expect(() => motion.accept(record("PARAM_VALUE", { param_id: "H_SW_TYPE", param_value: 0 }), 2001)).toThrow("H3-120");
+    expect(motion.bladePitch).toBeNull();
+    motion.accept(record("PARAM_VALUE", { param_id: "H_SW_TYPE", param_value: 3 }), 2002);
+    expect(motion.bladePitch).not.toBeNull();
+    motion.reset();
+    motion.accept(servo(1500), 2100);
+    expect(motion.bladePitch).toBeNull();
+  });
+
   it("uses explicitly labeled physics rotor RPM without inventing motor RPM", () => {
     const motion = new VehicleMotion();
     motion.accept(record("RPM", { rpm1: 2000 }), 0);

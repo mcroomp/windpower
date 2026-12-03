@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { buildAirframe, ROTOR_BOUNDS, updateBladePitch } from "../src/airframe";
+import { buildAirframe, ROTOR_BOUNDS, updateRotorPose } from "../src/airframe";
 import { fitRotorCamera } from "../src/rotor-framing";
 
 function camera(aspect: number): THREE.PerspectiveCamera {
@@ -50,9 +50,8 @@ describe("automatic rotor framing", () => {
     fitRotorCamera(view, airframe.rotor);
     const position = view.position.clone();
     for (let index = 0; index < 12; index += 1) {
-      airframe.rotor.rotation.y = index * Math.PI / 6;
-      updateBladePitch(airframe, {
-        cyclicLeftRight: 0.7, cyclicUpDown: -0.5, collectiveUpDown: 0.8,
+      updateRotorPose(airframe, index * Math.PI / 6, {
+        rollRad: 0.21, pitchRad: -0.15, collectiveRad: 0.2,
       });
       expect(fitRotorCamera(view, airframe.rotor)).toBe(false);
       expect(view.position.distanceTo(position)).toBeLessThan(1e-10);

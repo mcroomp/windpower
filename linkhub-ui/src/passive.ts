@@ -10,8 +10,8 @@ import {
 import { enumIs, isArmed, isVehicleHeartbeat, mavEnum } from "./mav";
 import type { TelemetryStore } from "./telemetry";
 import { DISPLAY_TELEMETRY_RATES } from "./telemetry-rates";
-import type { MessageRecord } from "./types";
-import { swashNeutralTrim, swashServoEnvelope, swashSweepTarget, validateSwashLimits, validateSwashTarget, type SwashGeometry, type SwashLimits, type SwashServo, type SwashTarget } from "./swashplate";
+import type { MessageRecord, ParameterResult } from "./types";
+import { SWASH_GEOMETRY_PARAMETERS, swashGeometryFromParameters, swashNeutralTrim, swashServoEnvelope, swashSweepTarget, validateSwashLimits, validateSwashTarget, type SwashGeometry, type SwashLimits, type SwashTarget } from "./swashplate";
 
 const MODE_ACRO = 1;
 const MODE_GUIDED_NOGPS = 20;
@@ -389,31 +389,13 @@ export class PassiveController {
   }
 
   async readSwashGeometry(signal?: AbortSignal): Promise<SwashGeometry> {
-    const read = async (name: string) => {
+    const parameters = new Map<string, ParameterResult>();
+    for (const name of SWASH_GEOMETRY_PARAMETERS) {
       const parameter = await this.api.getParameter(name, signal);
       signal?.throwIfAborted();
-      if (!Number.isFinite(parameter.value)) throw new Error(`${name} is not finite.`);
-      return parameter.value;
-    };
-    const flag = async (name: string) => {
-      const value = await read(name);
-      if (value !== 0 && value !== 1) throw new Error(`${name} must be 0 or 1.`);
-      return value === 1;
-    };
-    const type = await read("H_SW_TYPE");
-    const collectiveReversed = await flag("H_SW_COL_DIR");
-    const linear = await flag("H_SW_LIN_SVO");
-    const servo = async (channel: number): Promise<SwashServo> => {
-      const fn = await read(`SERVO${channel}_FUNCTION`);
-      if (fn !== 32 + channel) throw new Error(`Envelope requires SERVO${channel}_FUNCTION=${32 + channel}.`);
-      return {
-        min: await read(`SERVO${channel}_MIN`),
-        max: await read(`SERVO${channel}_MAX`),
-        trim: await read(`SERVO${channel}_TRIM`),
-        reversed: await flag(`SERVO${channel}_REVERSED`),
-      };
-    };
-    return { type, collectiveReversed, linear, servos: [await servo(1), await servo(2), await servo(3)] };
+      parameters.set(name, parameter);
+    }
+    return swashGeometryFromParameters(parameters);
   }
 
   async applySwashLimits(limits: SwashLimits): Promise<SwashLimits> {

@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { SwashControlPositions } from "./swashplate";
+import { bladePitchAtAzimuth, type BladePitchState } from "./swashplate";
 
 // Planform from simulation/rotor_definitions/beaupoil_2026.yaml. The remaining
 // dimensions are visual assumptions shared with viz3d/visualize_rotor_model.py.
@@ -73,20 +73,14 @@ export interface Airframe {
   textures: THREE.Texture[];
 }
 
-// Illustrative travel, shared with the normalized servo widgets, not calibrated blade degrees.
-const BLADE_DISPLAY_TRAVEL_RAD = Math.PI / 6;
-
-export function updateBladePitch(airframe: Airframe, controls: SwashControlPositions | null): boolean {
-  let changed = false;
+export function updateRotorPose(airframe: Airframe, spin: number, pitch: BladePitchState | null): boolean {
+  let changed = airframe.rotor.rotation.y !== spin;
+  airframe.rotor.rotation.y = spin;
   airframe.blades.forEach((blade, index) => {
-    const azimuth = airframe.rotor.rotation.y + index * 2 * Math.PI / airframe.blades.length;
-    // Model +X is forward; a positive rotor azimuth turns toward model -Z (left).
-    const travel = controls === null ? 0 : controls.collectiveUpDown
-      + (controls.cyclicLeftRight * Math.cos(azimuth)
-        + controls.cyclicUpDown * Math.sin(azimuth)) / 2;
-    const pitch = travel * BLADE_DISPLAY_TRAVEL_RAD;
-    if (blade.rotation.x !== pitch) {
-      blade.rotation.x = pitch;
+    const angle = pitch ? bladePitchAtAzimuth(pitch, spin + index * 2 * Math.PI / airframe.blades.length) : 0;
+    if (blade.rotation.x !== angle) {
+      // Local -Z is the advancing edge; positive feathering lifts it toward +Y.
+      blade.rotation.x = angle;
       changed = true;
     }
   });
@@ -215,15 +209,16 @@ export function buildAirframe(): Airframe {
     const angle = index * 2 * Math.PI / ROTOR.bladeCount;
     const arm = new THREE.Group();
     arm.rotation.y = angle;
-
     const blade = new THREE.Group();
+    blade.name = `blade-feather-${index + 1}`;
+    arm.add(blade);
+    blades.push(blade);
+
     blade.add(new THREE.Mesh(bladeGeometry, wood), new THREE.LineSegments(bladeEdges, woodEdge));
     const tipCross = new THREE.LineSegments(tipCrossGeometry, tipCrossMaterial);
     tipCross.name = "blade-tip-cross";
     tipCross.position.x = ROTOR.radiusM;
     blade.add(tipCross);
-    arm.add(blade);
-    blades.push(blade);
 
     const housingMesh = new THREE.Mesh(housingGeometry, housing);
     housingMesh.position.x = housingRadius;

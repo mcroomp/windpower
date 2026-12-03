@@ -7,6 +7,7 @@ import { ExperimentController } from "../src/experiment";
 import { MavCmd, MavResult } from "../src/generated/protocol";
 import { enumIs, isArmed } from "../src/mav";
 import { PassiveController, parseRunPassive } from "../src/passive";
+import { BLADE_PITCH_PARAMETERS } from "../src/swashplate";
 import { TelemetryStore } from "../src/telemetry";
 import { VehicleMotion } from "../src/vehicle-motion";
 import { WobbleModel } from "../src/wobble-model";
@@ -32,6 +33,19 @@ async function drive<T>(operation: Promise<T>, timeoutMs = 25_000): Promise<T> {
 }
 
 describe("interactive browser simulator", () => {
+  it("shows a sample camera QR without offering a real pairing URL or claiming a phone is connected", async () => {
+    const { api } = fixture();
+    const camera = await api.cameraStatus();
+    expect(camera.qr_svg).toContain("<svg");
+    expect(camera.reason).toContain("Demo only");
+    expect(camera).toMatchObject({ url: null, phones: [], videos: [], experiment_id: null });
+    await api.startExperiment("Camera example", "", "wifi");
+    const activeCamera = await api.cameraStatus();
+    expect(activeCamera.experiment_id).toBe((await api.experiment())!.id);
+    expect(activeCamera.phones).toEqual([]);
+    expect(activeCamera.videos).toEqual([]);
+  });
+
   it("runs a complete experiment through unmodified production controllers without network or persistence", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
     const network = vi.fn(() => { throw new Error("Unexpected network access"); });
@@ -57,17 +71,29 @@ describe("interactive browser simulator", () => {
       expect(passive.phase).toBe("running");
       expect(isArmed(await api.status())).toBe(true);
       expect((await api.status()).custom_mode).toBe(20);
+
+      const motor = await api.motorStatus();
+      expect(motor).toMatchObject({ connected: true, running: false });
+      if (!motor.available || !motor.control_id) throw new Error("Missing simulated motor connection");
+      const motorControlId = motor.control_id;
+      const runWithMotor = async (milliseconds: number) => {
+        for (let elapsed = 0; elapsed < milliseconds; elapsed += 500) {
+          await api.runMotor("demo-motor", motorControlId, 40, "forward", 2000);
+          await vi.advanceTimersByTimeAsync(Math.min(500, milliseconds - elapsed));
+        }
+      };
+      await runWithMotor(5000);
       await passive.adjust("roll", 1);
       await passive.adjust("pitch", -1);
       await passive.adjust("yaw", 1);
       await passive.adjust("collective", 1);
-      await vi.advanceTimersByTimeAsync(2000);
+      await runWithMotor(4000);
       const attitude = eulerFromAttitudeQuaternion(telemetry.get("ATTITUDE_QUATERNION"));
-      expect(attitude?.roll).toBeCloseTo(0, 10);
-      expect(attitude?.pitch).toBeCloseTo(0, 10);
+      expect(Math.abs(attitude!.roll)).toBeLessThanOrEqual(0.004);
+      expect(Math.abs(attitude!.pitch)).toBeLessThanOrEqual(0.004);
       const diag = telemetry.get("DEBUG_FLOAT_ARRAY", "rx", "RAWES_DIAG")!;
-      expect(diagValue(diag, "OL_RSP")).toBeCloseTo(5 * Math.PI / 180, 5);
-      expect(diagValue(diag, "OL_PSP")).toBeCloseTo(-5 * Math.PI / 180, 5);
+      expect(diagValue(diag, "OL_RSP")).toBeGreaterThan(0.2);
+      expect(diagValue(diag, "OL_PSP")).toBeLessThan(-0.3);
       const servos = telemetry.get("SERVO_OUTPUT_RAW")!.fields;
       const servo1 = Number(servos.servo1_raw);
       const servo2 = Number(servos.servo2_raw);
@@ -76,14 +102,6 @@ describe("interactive browser simulator", () => {
       expect(Math.abs((servo1 + servo2) / 2 - servo3)).toBeGreaterThan(10);
       expect(attitude?.yaw).toBeGreaterThan(0.03);
       expect(telemetry.get("ATTITUDE_TARGET")?.fields.thrust).toBeCloseTo(0.392, 3);
-
-      const motor = await api.motorStatus();
-      expect(motor).toMatchObject({ connected: true, running: false });
-      if (!motor.available || !motor.control_id) throw new Error("Missing simulated motor connection");
-      for (let index = 0; index < 6; index += 1) {
-        await api.runMotor("demo-motor", motor.control_id, 40, "forward", 2000);
-        await vi.advanceTimersByTimeAsync(500);
-      }
       const rpm = Number(telemetry.get("RPM")?.fields.rpm1);
       expect(rpm).toBeGreaterThan(800);
       await experiment.mark("Powered run");
@@ -154,6 +172,17 @@ describe("interactive browser simulator", () => {
       const servo = telemetry.get("SERVO_OUTPUT_RAW")!.fields;
       expect(servo.servo1_raw).not.toBe(servo.servo2_raw);
       expect(servo.servo9_raw).toBe((await api.getParameter("SERVO9_MIN")).value);
+      const motion = new VehicleMotion();
+      motion.configureSwash(await api.getParameters(BLADE_PITCH_PARAMETERS));
+      const batch = await api.queryMessages({ after: "v1:0", collapse: true });
+      for (const record of batch.records) motion.accept(record, performance.now());
+      expect(motion.bladePitch?.rollRad).toBeCloseTo(0.3 * 0.3, 3);
+      expect(motion.bladePitch?.pitchRad).toBeCloseTo(-0.2 * 0.3, 3);
+      expect(motion.bladePitch?.collectiveRad).toBeCloseTo(6.4 * Math.PI / 180, 3);
+      await api.setParameter("H_COL_ANG_MAX", 20);
+      const changed = await api.queryMessages({ after: batch.next_cursor });
+      for (const record of changed.records) motion.accept(record, performance.now());
+      expect(motion.bladePitch?.collectiveRad).toBeCloseTo(11.2 * Math.PI / 180, 3);
       await passive.stop();
       await api.setParameter("ATC_RAT_YAW_P", 0.22, false);
       expect((await api.getParameters(["ATC_RAT_YAW_P", "RAWES_MODE"])).get("ATC_RAT_YAW_P")?.value).toBe(0.22);
@@ -174,6 +203,8 @@ describe("interactive browser simulator", () => {
       advance(1000);
       await api.setParameter("ATC_RAT_YAW_P", gain, false);
       await api.setParameter("ATC_RAT_YAW_I", 0);
+      await api.setMessageRates({ PID_TUNING: 100, ATTITUDE_QUATERNION: 100, SERVO_OUTPUT_RAW: 100 });
+      await api.setParameter("RAWES_TEL_HZ", 100);
       await api.setArmed(true);
       await api.setParameter("RAWES_MODE", 2);
       expect(enumIs((await api.command(MavCmd.USER_1)).result, MavResult.DENIED)).toBe(true);
@@ -182,13 +213,22 @@ describe("interactive browser simulator", () => {
       await api.setParameter("RAWES_MODE", 3);
       await api.command(MavCmd.USER_2);
       await api.sendRawMessage("NAMED_VALUE_FLOAT", { name: "RAWES_YOFF", value: 0.25 });
-      advance(500);
+      // Compare the initial motor transient, before rate feedback closes the gain difference.
+      advance(20);
       const batch = await api.queryMessages({ after: "v1:0", collapse: true });
       const latest = (name: string) => batch.records.find((record) => record.message === name)!;
       const pid = latest("PID_TUNING").fields;
       const attitude = latest("ATTITUDE_QUATERNION");
       expect(Number(pid.achieved)).toBeCloseTo(Number(attitude.fields.yawspeed), 5);
       expect(Number(pid.P)).toBeCloseTo(gain * (Number(pid.desired) - Number(pid.achieved)), 2);
+      for (const [rate, error, speed] of [
+        ["OL_RSP", "OL_RER", "rollspeed"],
+        ["OL_PSP", "OL_PER", "pitchspeed"],
+        ["OL_YSP", "OL_YER", "yawspeed"],
+      ] as const) {
+        const diag = latest("DEBUG_FLOAT_ARRAY");
+        expect(diagValue(diag, error)).toBeCloseTo(diagValue(diag, rate)! - Number(attitude.fields[speed]), 6);
+      }
       const output = diagValue(latest("DEBUG_FLOAT_ARRAY"), "YFF_U")!;
       expect(Number(latest("SERVO_OUTPUT_RAW").fields.servo9_raw)).toBeCloseTo(1000 + output * 1000, -1);
       expect(output).toBeCloseTo(diagValue(latest("DEBUG_FLOAT_ARRAY"), "YFF_T")! + Number(pid.P), 2);

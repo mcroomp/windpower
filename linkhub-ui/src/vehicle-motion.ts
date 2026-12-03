@@ -1,5 +1,9 @@
 import * as THREE from "three";
-import type { MessageRecord } from "./types";
+import {
+  BLADE_PITCH_PARAMETERS, bladePitchCalibration, CYCLIC_BLADE_PITCH_GAIN_RAD, decodeH3ServoOutputs,
+  type BladePitchCalibration, type BladePitchState,
+} from "./swashplate";
+import type { MessageRecord, ParameterResult } from "./types";
 
 const WORLD_FROM_NED = new THREE.Quaternion().setFromRotationMatrix(
   new THREE.Matrix4().set(
@@ -59,6 +63,7 @@ export class VehicleMotion {
   targetVisible = false;
   rpm = 0;
   rotorRpm = 0;
+  bladePitch: BladePitchState | null = null;
 
   private readonly desiredPosition = new THREE.Vector3();
   private readonly desiredAttitude = new THREE.Quaternion();
@@ -72,6 +77,32 @@ export class VehicleMotion {
   private targetTime = -Infinity;
   private desiredRpm = 0;
   private physicsRotorRpm: number | null = null;
+  private swashParameters = new Map<string, ParameterResult>();
+  private swashCalibration: BladePitchCalibration | null = null;
+  private servoPwm: readonly [number, number, number] | null = null;
+  private servoTime = -Infinity;
+  private desiredBladePitch: BladePitchState | null = null;
+
+  configureSwash(parameters: ReadonlyMap<string, ParameterResult>): void {
+    this.swashParameters = new Map([...parameters].filter(([name]) => BLADE_PITCH_PARAMETERS.includes(name)));
+    this.swashCalibration = null;
+    this.bladePitch = this.desiredBladePitch = null;
+    this.swashCalibration = bladePitchCalibration(parameters);
+    this.decodeSwash();
+  }
+
+  private decodeSwash(): void {
+    if (!this.servoPwm || !this.swashCalibration) return;
+    const state = decodeH3ServoOutputs(this.servoPwm, this.swashCalibration);
+    if (!state) return;
+    const { minPitchRad, maxPitchRad } = this.swashCalibration;
+    this.desiredBladePitch = {
+      rollRad: state.roll * CYCLIC_BLADE_PITCH_GAIN_RAD,
+      pitchRad: state.pitch * CYCLIC_BLADE_PITCH_GAIN_RAD,
+      collectiveRad: minPitchRad + THREE.MathUtils.clamp(state.collective, 0, 1) * (maxPitchRad - minPitchRad),
+    };
+    if (!this.bladePitch) this.bladePitch = { ...this.desiredBladePitch };
+  }
 
   reset(): void {
     this.hasPosition = false;
@@ -81,6 +112,11 @@ export class VehicleMotion {
     this.rpm = 0;
     this.rotorRpm = 0;
     this.physicsRotorRpm = null;
+    this.swashParameters.clear();
+    this.swashCalibration = null;
+    this.servoPwm = null;
+    this.servoTime = -Infinity;
+    this.bladePitch = this.desiredBladePitch = null;
   }
 
   targetArrowPose(origin: THREE.Vector3, direction: THREE.Vector3): void {
@@ -108,6 +144,27 @@ export class VehicleMotion {
       return;
     }
     switch (record.message) {
+      case "SERVO_OUTPUT_RAW": {
+        if (record.fields.port !== 0) break;
+        const pwm = [
+          numberField(record, "servo1_raw"), numberField(record, "servo2_raw"), numberField(record, "servo3_raw"),
+        ] as const;
+        if (pwm[0] === null || pwm[1] === null || pwm[2] === null || pwm.some((value) => value === null || value <= 0)) break;
+        if (now - this.servoTime > STALE_AFTER_MS) this.bladePitch = null;
+        this.servoPwm = [pwm[0], pwm[1], pwm[2]];
+        this.servoTime = now;
+        this.decodeSwash();
+        break;
+      }
+      case "PARAM_VALUE": {
+        const name = typeof record.fields.param_id === "string" ? record.fields.param_id.replace(/\0.*$/, "") : "";
+        const parameter = this.swashParameters.get(name);
+        const value = numberField(record, "param_value");
+        if (!parameter || value === null || parameter.value === value) break;
+        this.swashParameters.set(name, { ...parameter, value });
+        this.configureSwash(this.swashParameters);
+        break;
+      }
       case "ATTITUDE_QUATERNION":
         if (readQuaternion(record, this.actualBodyToNed)) {
           this.desiredAttitude.copy(this.actualBodyToNed)
@@ -161,8 +218,15 @@ export class VehicleMotion {
     }
   }
 
-  update(elapsed: number, _now: number): void {
+  update(elapsed: number, now: number): void {
     const blend = -Math.expm1(-Math.max(0, elapsed) / SMOOTHING_SECONDS);
+    if (now - this.servoTime > STALE_AFTER_MS) {
+      this.bladePitch = this.desiredBladePitch = null;
+    } else if (this.bladePitch && this.desiredBladePitch) {
+      this.bladePitch.rollRad += (this.desiredBladePitch.rollRad - this.bladePitch.rollRad) * blend;
+      this.bladePitch.pitchRad += (this.desiredBladePitch.pitchRad - this.bladePitch.pitchRad) * blend;
+      this.bladePitch.collectiveRad += (this.desiredBladePitch.collectiveRad - this.bladePitch.collectiveRad) * blend;
+    }
     if (this.hasPosition) {
       this.position.lerp(this.desiredPosition, blend);
     }

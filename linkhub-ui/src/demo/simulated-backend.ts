@@ -1,3 +1,4 @@
+import qrcode from "qrcode-generator";
 import recording from "./pumping-cycle.json";
 import { DemoRequestError, readJournal } from "./journal";
 import { DemoSimulator } from "./simulator";
@@ -14,6 +15,10 @@ import type {
 const GENERATION = "browser-simulator:1";
 const MAX_RECORDS = 60_000;
 const SAMPLE_HZ = 100;
+const cameraQr = qrcode(0, "L");
+cameraQr.addData("RAWES DEMO: CAMERA PAIRING EXAMPLE ONLY. NO CONNECTION.", "Alphanumeric");
+cameraQr.make();
+const CAMERA_QR_SVG = cameraQr.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
 const INPUT_LIMITS: Record<string, readonly [number, number]> = {
   RAWES_THR: [0, 1], RAWES_COL: [0, 1], RAWES_RLL: [-1, 1], RAWES_PIT: [-1, 1],
   RAWES_ROFF: [-Math.PI / 6, Math.PI / 6], RAWES_POFF: [-Math.PI / 6, Math.PI / 6],
@@ -174,10 +179,20 @@ export class SimulatedBackend {
     if (type !== MavParamType.REAL32 && !Number.isInteger(value)) throw new DemoRequestError(`${name} requires an integer`);
     if (name === "RAWES_MODE" && ![0, 2, 3, 6].includes(value)) throw new DemoRequestError("Simulator supports RAWES_MODE 0, 2, 3 and 6 only");
     if (name === "RAWES_TEL_HZ") finite(value, name, 0, 300);
-    if (name.startsWith("ATC_RAT_YAW_") && value < 0) throw new DemoRequestError("PID gains must be nonnegative");
+    if (/^ATC_(RAT_|ANG_|ACC_|RATE_|INPUT_TC)/.test(name) && value < 0) throw new DemoRequestError("Control gains and limits must be nonnegative");
+    if (name === "RAWES_YFF_TAU" || name === "RAWES_YAW_SLP") finite(value, name, 0);
+    if (name === "RAWES_YFF_MAX" || name === "H_YAW_TRIM") finite(value, name, 0, 1);
+    if (name === "H_CYC_MAX") finite(value, name, 0, 4500);
     if (name === "SERVO9_FUNCTION" && value !== 36) throw new DemoRequestError("SERVO9_FUNCTION must remain 36");
     if (name === "H_SW_TYPE" && value !== 3) throw new DemoRequestError("Simulator supports H3-120 swash only");
     return { ...parameter, value, type: mavEnum(type) };
+  }
+
+  private publishParameter(parameter: ParameterResult): void {
+    this.append("PARAM_VALUE", {
+      param_id: parameter.name, param_value: parameter.value, param_type: parameter.type,
+      param_count: this.parameters.size, param_index: 65535,
+    }, this.now());
   }
 
   private command(body: JsonObject): JsonObject {
@@ -202,7 +217,7 @@ export class SimulatedBackend {
         break;
       case MavCmd.USER_2:
         if (!this.model.armed || this.model.mode !== 20 || this.model.parameter("RAWES_MODE") !== 3) result = MavResult.DENIED;
-        else this.model.capture();
+        else this.model.enterPassive(params[0] ?? 0);
         break;
       default: result = MavResult.UNSUPPORTED;
     }
@@ -232,7 +247,11 @@ export class SimulatedBackend {
       if (method === "GET" && path === "/v1/mavlink/status") return json(this.status());
       if (method === "GET" && path === "/v1/csv") return json({ available: false, columns: [], rows_received: 0, latest: null, recent: [] });
       if (method === "GET" && path === "/v1/camera") {
-        return json({ now_ns: Math.round((this.epoch + this.now()) * 1e9), url: null, reason: "Cameras are not simulated", qr_svg: null, phones: [], videos: [], experiment_id: this.active?.id ?? null });
+        return json({
+          now_ns: Math.round((this.epoch + this.now()) * 1e9), url: null,
+          reason: "Demo only: the sample QR contains an example message, not a camera pairing URL. No phone connects and no video is captured.",
+          qr_svg: CAMERA_QR_SVG, phones: [], videos: [], experiment_id: this.active?.id ?? null,
+        });
       }
       if (method === "GET" && path === "/v1/diagnostics/events") return json({ records: [], next_cursor: this.cursor });
       if (method === "POST" && path === "/v1/journal/flush") return json({ cursor: this.cursor });
@@ -309,7 +328,10 @@ export class SimulatedBackend {
             const parameter = object(entry);
             return this.parameterWrite(text(parameter.name, "Parameter name"), parameter);
           });
-          for (const parameter of parameters) this.parameters.set(parameter.name, parameter);
+          for (const parameter of parameters) {
+            this.parameters.set(parameter.name, parameter);
+            this.publishParameter(parameter);
+          }
           this.model.step(0, this.now());
           this.publish(this.now(), true);
           return json({ parameters });
@@ -321,6 +343,7 @@ export class SimulatedBackend {
         if (method === "PUT") {
           const parameter = this.parameterWrite(name, body);
           this.parameters.set(name, parameter);
+          this.publishParameter(parameter);
           this.model.step(0, this.now());
           this.publish(this.now(), true);
           return json(parameter);
