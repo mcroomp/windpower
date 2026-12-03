@@ -19,6 +19,10 @@ outside the 3D viewport, and continue updating from live telemetry.
 The scene's text overlay keeps only arming/mode, attitude, and motor/rotor RPM;
 swash, servo, and yaw-control details remain in their dedicated panels.
 
+The blue hub rotates with the rotor. The red checkerboard instrument bay carries
+the flight controller, sensors and counter-rotation motor. The motor turns the
+bay relative to the spinning hub to hold a steady world heading.
+
 The 3D rotor retains RPM-driven spin. Each blade separately feathers about its
 spanwise axis using live S1/S2/S3 collective and cyclic travel, sampled at its
 current azimuth relative to the stationary swashplate. A two-line cross centered
@@ -162,17 +166,32 @@ offline reloads.
 
 The default demo is a synthetic bench experiment, not automatic flight playback:
 
+On each page load a non-modal tutorial highlights the next real control with a
+red box. Follow the instructions, then click **Next**; **Skip tutorial** dismisses
+the guide without running commands or changing experiment/motor state.
+The final **Finish** returns keyboard focus to the command input. The walkthrough
+is demo-only, is absent from recorded replay, and can be restarted by refreshing
+(which also resets the synthetic experiment).
+It first explains RAWES's wind-driven rotor kite and ground-generator pumping
+cycle, the purpose of the bench interface, and how the synthetic bench differs
+from flight. A UI/panel overview follows, then the **Cameras** dialog and a sample
+QR before experiment creation.
+The QR encodes a demo message, not a pairing URL: it does not connect a phone,
+request camera access, or record video. The guide explains the real same-network
+phone setup separately.
+
 1. Click **Start Experiment**, enter a name, and start. Allow the simulated
    snapshot check to complete (about one second; the UI polls every two seconds).
 2. Enter `run passive` in the terminal. The normal controller arms, waits for
    simulated heli runup, enters GUIDED_NOGPS, and verifies three seconds of
    quiet attitude before enabling passive controls.
-3. Keep the terminal input focused for keyboard controls: arrow keys for
-   roll/pitch, `,`/`.` for yaw, `-`/`=` for thrust, and Space to recapture.
-   Open **Yaw** and **Wobble** for synthetic live diagnostics.
-4. The simulated motor connects automatically, stopped. To spin the rotor,
+3. The simulated motor connects automatically, stopped. To spin the rotor,
    set its speed and click **Start**. The drive is independent of vehicle arming:
    this is a fake external bench motor, not a rotor flight motor.
+4. Return to the terminal input and keep it focused for keyboard controls: arrow keys for
+   roll/pitch, `,`/`.` for yaw, `-`/`=` for thrust, and Space to recapture.
+   The `=` key (the +/= key without Shift) increases thrust; `-` decreases it.
+   Open **Yaw** and **Wobble** for synthetic live diagnostics.
 5. Add segment labels with `experiment mark LABEL`. Click **Stop** to ramp the
    motor down, wait for rotor spin-down, apply safe-off, and finish.
 

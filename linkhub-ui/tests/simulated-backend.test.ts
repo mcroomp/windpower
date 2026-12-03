@@ -33,6 +33,19 @@ async function drive<T>(operation: Promise<T>, timeoutMs = 25_000): Promise<T> {
 }
 
 describe("interactive browser simulator", () => {
+  it("shows a sample camera QR without offering a real pairing URL or claiming a phone is connected", async () => {
+    const { api } = fixture();
+    const camera = await api.cameraStatus();
+    expect(camera.qr_svg).toContain("<svg");
+    expect(camera.reason).toContain("Demo only");
+    expect(camera).toMatchObject({ url: null, phones: [], videos: [], experiment_id: null });
+    await api.startExperiment("Camera example", "", "wifi");
+    const activeCamera = await api.cameraStatus();
+    expect(activeCamera.experiment_id).toBe((await api.experiment())!.id);
+    expect(activeCamera.phones).toEqual([]);
+    expect(activeCamera.videos).toEqual([]);
+  });
+
   it("runs a complete experiment through unmodified production controllers without network or persistence", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
     const network = vi.fn(() => { throw new Error("Unexpected network access"); });

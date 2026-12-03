@@ -1,3 +1,4 @@
+import qrcode from "qrcode-generator";
 import recording from "./pumping-cycle.json";
 import { DemoRequestError, readJournal } from "./journal";
 import { DemoSimulator } from "./simulator";
@@ -14,6 +15,10 @@ import type {
 const GENERATION = "browser-simulator:1";
 const MAX_RECORDS = 60_000;
 const SAMPLE_HZ = 100;
+const cameraQr = qrcode(0, "L");
+cameraQr.addData("RAWES DEMO: CAMERA PAIRING EXAMPLE ONLY. NO CONNECTION.", "Alphanumeric");
+cameraQr.make();
+const CAMERA_QR_SVG = cameraQr.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
 const INPUT_LIMITS: Record<string, readonly [number, number]> = {
   RAWES_THR: [0, 1], RAWES_COL: [0, 1], RAWES_RLL: [-1, 1], RAWES_PIT: [-1, 1],
   RAWES_ROFF: [-Math.PI / 6, Math.PI / 6], RAWES_POFF: [-Math.PI / 6, Math.PI / 6],
@@ -242,7 +247,11 @@ export class SimulatedBackend {
       if (method === "GET" && path === "/v1/mavlink/status") return json(this.status());
       if (method === "GET" && path === "/v1/csv") return json({ available: false, columns: [], rows_received: 0, latest: null, recent: [] });
       if (method === "GET" && path === "/v1/camera") {
-        return json({ now_ns: Math.round((this.epoch + this.now()) * 1e9), url: null, reason: "Cameras are not simulated", qr_svg: null, phones: [], videos: [], experiment_id: this.active?.id ?? null });
+        return json({
+          now_ns: Math.round((this.epoch + this.now()) * 1e9), url: null,
+          reason: "Demo only: the sample QR contains an example message, not a camera pairing URL. No phone connects and no video is captured.",
+          qr_svg: CAMERA_QR_SVG, phones: [], videos: [], experiment_id: this.active?.id ?? null,
+        });
       }
       if (method === "GET" && path === "/v1/diagnostics/events") return json({ records: [], next_cursor: this.cursor });
       if (method === "POST" && path === "/v1/journal/flush") return json({ cursor: this.cursor });
