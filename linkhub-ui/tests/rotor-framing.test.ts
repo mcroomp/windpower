@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { buildAirframe, ROTOR_BOUNDS, updateRotorPose } from "../src/airframe";
+import { BladePitchTrails } from "../src/blade-pitch-trails";
 import { fitRotorCamera } from "../src/rotor-framing";
 
 function camera(aspect: number): THREE.PerspectiveCamera {
@@ -46,6 +47,8 @@ describe("automatic rotor framing", () => {
   it("keeps all feathered blade geometry inside the viewport without zooming with rotor spin", () => {
     const view = camera(0.55);
     const airframe = buildAirframe();
+    const trails = new BladePitchTrails(airframe);
+    airframe.root.add(trails.group);
     airframe.root.rotation.set(0.7, 0.2, -0.5);
     fitRotorCamera(view, airframe.rotor);
     const position = view.position.clone();
@@ -53,19 +56,24 @@ describe("automatic rotor framing", () => {
       updateRotorPose(airframe, index * Math.PI / 6, {
         rollRad: 0.21, pitchRad: -0.15, collectiveRad: 0.2,
       });
+      trails.update(index * Math.PI / 6, Math.PI / 6, {
+        rollRad: 0.21, pitchRad: -0.15, collectiveRad: 0.2,
+      }, index * 0.1);
       expect(fitRotorCamera(view, airframe.rotor)).toBe(false);
       expect(view.position.distanceTo(position)).toBeLessThan(1e-10);
-      airframe.rotor.updateWorldMatrix(true, true);
       let extent = 0;
-      airframe.rotor.traverse((part) => {
-        if (!(part instanceof THREE.Mesh) && !(part instanceof THREE.Line)) return;
-        const vertices = part.geometry.getAttribute("position");
-        for (let vertex = 0; vertex < vertices.count; vertex += 1) {
-          const point = new THREE.Vector3().fromBufferAttribute(vertices, vertex)
-            .applyMatrix4(part.matrixWorld).project(view);
-          extent = Math.max(extent, Math.abs(point.x), Math.abs(point.y));
-        }
-      });
+      for (const group of [airframe.rotor, trails.group]) {
+        group.updateWorldMatrix(true, true);
+        group.traverse((part) => {
+          if (!(part instanceof THREE.Mesh) && !(part instanceof THREE.Line)) return;
+          const vertices = part.geometry.getAttribute("position");
+          for (let vertex = 0; vertex < vertices.count; vertex += 1) {
+            const point = new THREE.Vector3().fromBufferAttribute(vertices, vertex)
+              .applyMatrix4(part.matrixWorld).project(view);
+            extent = Math.max(extent, Math.abs(point.x), Math.abs(point.y));
+          }
+        });
+      }
       expect(extent).toBeLessThan(0.961);
     }
   });

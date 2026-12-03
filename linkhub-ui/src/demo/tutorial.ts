@@ -48,6 +48,10 @@ const STEPS = [
       and not the wind. Roll/pitch commands tilt this reference. Compare it with
       the actual rotor axis; the <b>Target Error</b> bullseye shows their tilt
       difference, ignoring rotation about that axis.</p>
+      <p>One blade leaves <b>red leading-edge</b> and <b>blue trailing-edge</b>
+      tip trails. Collective separates the rings vertically; cyclic makes
+      them undulate once per turn. The faint grey ring is the neutral plane.
+      Older trail samples fade away.</p>
       Click a panel's name to expand its details. Next, we will attach cameras
       before creating an experiment. Follow the red boxes yourself; the guide
       does not run commands for you.`,
