@@ -1,4 +1,4 @@
-import { Euler, Quaternion } from "three";
+import { Euler, Quaternion, Vector3 } from "three";
 import { DIAG_KEYS, type DiagKey } from "../diag-array";
 import {
   MavAutopilot, MavLandedState, MavModeFlag, MavSeverity, MavState, MavType,
@@ -7,13 +7,14 @@ import {
 import { mavEnum } from "../mav";
 import { MOTOR_TO_ROTOR_GEAR_RATIO } from "../vehicle-motion";
 import type { JsonObject, MotorStatus, ParameterResult } from "../types";
+import { DemoRateController } from "./rate-controller";
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
-const wrap = (value: number) => Math.atan2(Math.sin(value), Math.cos(value));
-const quaternion = (roll: number, pitch: number, yaw: number) => {
-  const q = new Quaternion().setFromEuler(new Euler(roll, pitch, yaw, "ZYX"));
-  return [q.w, q.x, q.y, q.z];
-};
+// Illustrative finite-torque governor, matching simulation/torque_model.py's structure.
+const YAW_MOTOR_MAX_SPEED = 578; // rad/s at the motor shaft
+const YAW_MOTOR_INERTIA = 0.02 / MOTOR_TO_ROTOR_GEAR_RATIO ** 2 + 1e-5;
+const YAW_MOTOR_KP = 0.0052;
+const YAW_MOTOR_MAX_TORQUE = 2;
 
 /** Deliberately simple bench plant, not a flight controller or flight-physics port. */
 export class DemoSimulator {
@@ -26,27 +27,30 @@ export class DemoSimulator {
   motorDeadline = 0;
   motorDirection: "forward" | "reverse" = "forward";
   rotorRpm = 0;
-  private roll = 0;
-  private pitch = 0;
-  private yaw = 0;
-  private rollRate = 0;
-  private pitchRate = 0;
-  private yawRate = 0;
-  private yawAcceleration = 0;
-  private yawIntegral = 0;
-  private yawDesired = 0;
-  private yawP = 0;
-  private yawI = 0;
-  private yawD = 0;
-  private yawOutput = 0;
-  private anchor = { roll: 0, pitch: 0, yaw: 0 };
-  private target = { roll: 0, pitch: 0, yaw: 0 };
+  private readonly attitude = new Quaternion();
+  private readonly anchor = new Quaternion();
+  private readonly target = new Quaternion();
+  private readonly rates = new Vector3();
+  private readonly desiredRates = new Vector3();
+  private readonly rollControl: DemoRateController;
+  private readonly pitchControl: DemoRateController;
+  private readonly yawControl: DemoRateController;
+  private cyclicRoll = 0;
+  private cyclicPitch = 0;
+  private yawMotorSpeed = 0;
+  private yawMotorTorque = 0;
+  private fixedYawTrim = false;
   private runupAt: number | null = null;
   private previousMode = 0;
   private setupAt = 0;
   private readonly inputs = new Map<string, { value: number; at: number }>();
 
-  constructor(readonly parameters: Map<string, ParameterResult>) {}
+  constructor(readonly parameters: Map<string, ParameterResult>) {
+    const parameter = (name: string) => this.parameter(name);
+    this.rollControl = new DemoRateController("RLL", parameter);
+    this.pitchControl = new DemoRateController("PIT", parameter);
+    this.yawControl = new DemoRateController("YAW", parameter);
+  }
 
   parameter(name: string): number {
     const parameter = this.parameters.get(name);
@@ -66,13 +70,26 @@ export class DemoSimulator {
     this.armed = armed;
     this.runupAt = armed ? time + Math.max(this.parameter("H_RSC_RUNUP_TIME"), this.parameter("H_RSC_RAMP_TIME")) : null;
     if (!armed) {
-      this.yawIntegral = 0;
-      this.yawOutput = 0;
+      this.rollControl.reset();
+      this.pitchControl.reset();
+      this.yawControl.reset();
+      this.cyclicRoll = this.cyclicPitch = 0;
     }
   }
 
   capture(): void {
-    this.anchor = { roll: this.roll, pitch: this.pitch, yaw: this.yaw };
+    this.anchor.copy(this.attitude);
+  }
+
+  enterPassive(seed: number): void {
+    this.capture();
+    this.fixedYawTrim = seed >= 0;
+    if (this.fixedYawTrim) this.setYawTrim(clamp(seed, 0, this.parameter("RAWES_YFF_MAX")));
+  }
+
+  private setYawTrim(value: number): void {
+    const parameter = this.parameters.get("H_YAW_TRIM")!;
+    this.parameters.set(parameter.name, { ...parameter, value });
   }
 
   motorStatus(time: number): MotorStatus {
@@ -114,37 +131,89 @@ export class DemoSimulator {
       events.push("RAWES_COL timeout: neutral hold");
     }
     const passive = this.armed && this.mode === 20 && rawesMode === 3;
-    this.target = {
-      roll: this.anchor.roll + (passive ? this.input("RAWES_ROFF") : 0),
-      pitch: this.anchor.pitch + (passive ? this.input("RAWES_POFF") : 0),
-      yaw: this.anchor.yaw + (passive ? this.input("RAWES_YOFF") : 0),
-    };
-    const previousRoll = this.roll;
-    const previousPitch = this.pitch;
-    const previousYawRate = this.yawRate;
-    // The bench restrains roll/pitch; target errors drive swash travel, not free-flight tilt.
-    const vibration = passive ? Math.min(1, this.rotorRpm / 120) * 0.004 : 0;
-    const frequency = 2 * Math.PI * 1.2;
-    const blend = -Math.expm1(-dt / 0.35);
-    this.roll += (this.anchor.roll + vibration * Math.sin(time * frequency) - this.roll) * blend;
-    this.pitch += (this.anchor.pitch + vibration * Math.cos(time * frequency) - this.pitch) * blend;
-    if (dt > 0) {
-      this.rollRate = (this.roll - previousRoll) / dt;
-      this.pitchRate = (this.pitch - previousPitch) / dt;
+    this.target.copy(this.anchor);
+    if (passive) {
+      this.target.multiply(new Quaternion().setFromEuler(new Euler(
+        this.input("RAWES_ROFF"), this.input("RAWES_POFF"), this.input("RAWES_YOFF"), "ZYX",
+      )));
     }
-    this.yawDesired = passive ? clamp(wrap(this.target.yaw - this.yaw) * 2, -1.5, 1.5) : 0;
-    const error = this.yawDesired - this.yawRate;
-    this.yawIntegral = passive ? clamp(this.yawIntegral + error * dt, -0.5, 0.5) : 0;
-    this.yawP = passive ? this.parameter("ATC_RAT_YAW_P") * error : 0;
-    this.yawI = passive ? this.parameter("ATC_RAT_YAW_I") * this.yawIntegral : 0;
-    this.yawD = passive ? -this.parameter("ATC_RAT_YAW_D") * this.yawAcceleration : 0;
-    const trim = passive ? 0.12 + this.rotorRpm / 3000 : 0;
-    this.yawOutput = this.armed ? clamp(trim + this.yawP + this.yawI + this.yawD, 0, 1) : 0;
-    const desiredYawRate = passive ? (this.yawOutput - trim) * 8 : 0;
-    this.yawRate += (desiredYawRate - this.yawRate) * -Math.expm1(-dt / 0.2);
-    if (dt > 0) this.yawAcceleration = (this.yawRate - previousYawRate) / dt;
-    this.yaw += this.yawRate * dt;
+    // Keep the fast governor/rate feedback stable independently of telemetry sampling.
+    const steps = Math.max(1, Math.ceil(dt / 0.0025));
+    for (let index = 0; index < steps; index += 1) {
+      this.stepPlant(dt / steps, time - dt + (index + 1) * dt / steps, passive);
+      this.stepControl(dt / steps, passive);
+    }
     return events;
+  }
+
+  private stepPlant(dt: number, time: number, passive: boolean): void {
+    if (dt <= 0) return;
+    const motorCommand = passive ? this.yawControl.output : 0;
+    const speedError = motorCommand * YAW_MOTOR_MAX_SPEED - this.yawMotorSpeed;
+    const tau = this.armed ? YAW_MOTOR_INERTIA / YAW_MOTOR_KP : 0.35;
+    const speedChange = clamp(
+      speedError * -Math.expm1(-dt / tau),
+      -YAW_MOTOR_MAX_TORQUE / YAW_MOTOR_INERTIA * dt,
+      YAW_MOTOR_MAX_TORQUE / YAW_MOTOR_INERTIA * dt,
+    );
+    this.yawMotorSpeed += speedChange;
+    this.yawMotorTorque = this.armed ? YAW_MOTOR_INERTIA * speedChange / dt : 0;
+    const rotorSpeed = this.rotorRpm * 2 * Math.PI / 60;
+    // Rigid gearing: an uncompensated spinning rotor carries the inner hub with it.
+    this.rates.z = this.yawMotorSpeed / MOTOR_TO_ROTOR_GEAR_RATIO - rotorSpeed;
+    // The bench mount reacts cyclic torque: only small rotor-driven vibration
+    // tilts the body. Roll/pitch rate loops still drive the actual swash outputs.
+    const previous = new Euler().setFromQuaternion(this.attitude, "ZYX");
+    const vibration = Math.min(1, this.rotorRpm / 120) * 0.004;
+    const roll = vibration * Math.sin(time * 2 * Math.PI * 1.2);
+    const pitch = vibration * Math.cos(time * 2 * Math.PI * 1.2);
+    const rollRate = (roll - previous.x) / dt;
+    const pitchRate = (pitch - previous.y) / dt;
+    const yawRate = (this.rates.z + pitchRate * Math.sin(roll)) / (Math.cos(roll) * Math.cos(pitch));
+    this.rates.x = rollRate - yawRate * Math.sin(pitch);
+    this.rates.y = pitchRate * Math.cos(roll) + yawRate * Math.sin(roll) * Math.cos(pitch);
+    this.attitude.setFromEuler(new Euler(roll, pitch, previous.z + yawRate * dt, "ZYX"));
+  }
+
+  private stepControl(dt: number, passive: boolean): void {
+    if (!passive) {
+      this.rollControl.reset();
+      this.pitchControl.reset();
+      this.yawControl.reset();
+      this.desiredRates.set(0, 0, 0);
+      this.cyclicRoll = this.cyclicPitch = 0;
+      return;
+    }
+    const error = this.attitude.clone().invert().multiply(this.target);
+    const sign = error.w < 0 ? -1 : 1;
+    const vector = new Vector3(error.x, error.y, error.z).multiplyScalar(sign);
+    const length = vector.length();
+    if (length > 0) vector.multiplyScalar(2 * Math.atan2(length, Math.abs(error.w)) / length);
+    for (const [index, axis, rateAxis] of [[0, "RLL", "R"], [1, "PIT", "P"], [2, "YAW", "Y"]] as const) {
+      let demand = vector.getComponent(index) * this.parameter(`ATC_ANG_${axis}_P`);
+      const maxRate = this.parameter(`ATC_RATE_${rateAxis}_MAX`) * Math.PI / 180;
+      if (maxRate > 0) demand = clamp(demand, -maxRate, maxRate);
+      const previous = this.desiredRates.getComponent(index);
+      const tc = this.parameter("ATC_INPUT_TC");
+      const change = (demand - previous) * (tc > 0 ? -Math.expm1(-dt / tc) : 1);
+      const maxChange = this.parameter(`ATC_ACC_${rateAxis}_MAX`) * Math.PI / 180 * dt;
+      this.desiredRates.setComponent(index, previous + (maxChange > 0 ? clamp(change, -maxChange, maxChange) : change));
+    }
+    if (!this.fixedYawTrim && dt > 0) {
+      const slope = (this.parameter("RAWES_YAW_SLP") || 0.504) * 1000 * 2 * Math.PI / 60;
+      const trim = this.parameter("H_YAW_TRIM");
+      const target = clamp(this.yawControl.output - this.rates.z / slope, 0, this.parameter("RAWES_YFF_MAX"));
+      this.setYawTrim(trim + dt / (this.parameter("RAWES_YFF_TAU") + dt) * (target - trim));
+    }
+    this.rollControl.update(this.desiredRates.x, this.rates.x, dt, -1, 1);
+    this.pitchControl.update(this.desiredRates.y, this.rates.y, dt, -1, 1);
+    this.yawControl.update(this.desiredRates.z, this.rates.z, dt, 0, 1, this.parameter("H_YAW_TRIM"));
+    const magnitude = Math.hypot(this.rollControl.output, this.pitchControl.output);
+    const limit = this.parameter("H_CYC_MAX") / 4500;
+    const scale = magnitude > limit ? limit / magnitude : 1;
+    this.cyclicRoll = this.rollControl.output * scale;
+    this.cyclicPitch = this.pitchControl.output * scale;
+    this.rollControl.limited = this.pitchControl.limited = magnitude > limit;
   }
 
   messages(time: number): Record<string, JsonObject> {
@@ -153,20 +222,17 @@ export class DemoSimulator {
     const setup = !this.armed && rawesMode === 6;
     const collective = setup ? this.input("RAWES_COL", 0.5)
       : this.armed && rawesMode !== 0 ? this.input("RAWES_THR", 0.342) : 0.5;
-    const cyclicRoll = setup ? this.input("RAWES_RLL") : passive ? clamp((this.target.roll - this.roll) * 2, -0.5, 0.5) : 0;
-    const cyclicPitch = setup ? this.input("RAWES_PIT") : passive ? clamp((this.target.pitch - this.pitch) * 2, -0.5, 0.5) : 0;
+    const cyclicRoll = setup ? this.input("RAWES_RLL") : this.cyclicRoll;
+    const cyclicPitch = setup ? this.input("RAWES_PIT") : this.cyclicPitch;
     const pwm = this.swash(collective, cyclicRoll, cyclicPitch);
-    const q = quaternion(this.roll, this.pitch, this.yaw);
-    const target = quaternion(this.target.roll, this.target.pitch, this.target.yaw);
-    const rollspeed = this.rollRate - this.yawRate * Math.sin(this.pitch);
-    const pitchspeed = this.pitchRate * Math.cos(this.roll) + this.yawRate * Math.sin(this.roll) * Math.cos(this.pitch);
-    const yawspeed = -this.pitchRate * Math.sin(this.roll) + this.yawRate * Math.cos(this.roll) * Math.cos(this.pitch);
+    const q = [this.attitude.w, this.attitude.x, this.attitude.y, this.attitude.z];
+    const target = [this.target.w, this.target.x, this.target.y, this.target.z];
     const diag: Partial<Record<DiagKey, number>> = {
-      YFF_T: passive ? 0.12 + this.rotorRpm / 3000 : 0,
-      YFF_U: this.yawOutput, YFF_GZ: yawspeed,
-      OL_RSP: this.target.roll, OL_PSP: this.target.pitch, OL_YSP: this.target.yaw,
-      OL_RER: this.target.roll - this.roll, OL_PER: this.target.pitch - this.pitch,
-      OL_YER: wrap(this.target.yaw - this.yaw), OL_COL: collective,
+      YFF_T: passive ? this.parameter("H_YAW_TRIM") : 0,
+      YFF_U: this.yawControl.output, YFF_GZ: this.rates.z,
+      OL_RSP: this.rollControl.desired, OL_PSP: this.pitchControl.desired, OL_YSP: this.yawControl.desired,
+      OL_RER: this.rollControl.desired - this.rates.x, OL_PER: this.pitchControl.desired - this.rates.y,
+      OL_YER: this.yawControl.desired - this.rates.z, OL_COL: collective,
       ANCH_N: 0, ANCH_E: 0, ANCH_D: 0,
     };
     const mask = DIAG_KEYS.reduce((mask, key, index) => key in diag ? mask | (1 << index) : mask, 0);
@@ -178,28 +244,33 @@ export class DemoSimulator {
       },
       ATTITUDE_QUATERNION: {
         time_boot_ms: Math.round(time * 1000), q1: q[0], q2: q[1], q3: q[2], q4: q[3],
-        rollspeed, pitchspeed, yawspeed, repr_offset_q: [0, 0, 0, 0],
+        rollspeed: this.rates.x, pitchspeed: this.rates.y, yawspeed: this.rates.z, repr_offset_q: [0, 0, 0, 0],
       },
       ATTITUDE_TARGET: {
         time_boot_ms: Math.round(time * 1000), q: target, thrust: collective,
-        body_roll_rate: 0, body_pitch_rate: 0, body_yaw_rate: this.yawDesired, type_mask: "",
+        body_roll_rate: this.rollControl.desired, body_pitch_rate: this.pitchControl.desired,
+        body_yaw_rate: this.yawControl.desired, type_mask: "",
       },
       LOCAL_POSITION_NED: { time_boot_ms: Math.round(time * 1000), x: 0, y: 0, z: -4.5, vx: 0, vy: 0, vz: 0 },
       SERVO_OUTPUT_RAW: {
         time_usec: Math.round(time * 1e6), port: 0,
         servo1_raw: pwm[0], servo2_raw: pwm[1], servo3_raw: pwm[2],
         servo8_raw: this.armed ? 1900 : 1100,
-        servo9_raw: Math.round(this.parameter("SERVO9_MIN") + this.yawOutput * (this.parameter("SERVO9_MAX") - this.parameter("SERVO9_MIN"))),
+        servo9_raw: Math.round(this.parameter("SERVO9_MIN") + this.yawControl.output * (this.parameter("SERVO9_MAX") - this.parameter("SERVO9_MIN"))),
       },
       PID_TUNING: {
-        axis: mavEnum(PidTuningAxis.YAW), desired: this.yawDesired, achieved: this.yawRate,
-        FF: 0, P: this.yawP, I: this.yawI, D: this.yawD, SRate: 0, PDmod: 1,
+        axis: mavEnum(PidTuningAxis.YAW), desired: this.yawControl.desired, achieved: this.rates.z,
+        FF: this.yawControl.ff, P: this.yawControl.p, I: this.yawControl.i, D: this.yawControl.d, SRate: 0, PDmod: 1,
       },
       RPM: { rpm1: this.rotorRpm * MOTOR_TO_ROTOR_GEAR_RATIO, rpm2: -1 },
       DEBUG_FLOAT_ARRAY: { time_usec: Math.round(time * 1e6), name: "RAWES_DIAG", array_id: 1, data: [mask, ...DIAG_KEYS.map((key) => diag[key] ?? 0)] },
       EXTENDED_SYS_STATE: { landed_state: mavEnum(this.armed && rawesMode !== 0 ? MavLandedState.IN_AIR : MavLandedState.ON_GROUND) },
       BATTERY_STATUS: { id: 0, voltages: [24200, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535], current_battery: Math.round(100 + this.motorSpeed * 6), battery_remaining: 95 },
-      ESC_TELEMETRY_9_TO_12: { rpm: [Math.round(this.yawOutput * 15000), 0, 0, 0], current: [Math.round(this.yawOutput * 800), 0, 0, 0], voltage: [2420, 0, 0, 0] },
+      ESC_TELEMETRY_9_TO_12: {
+        rpm: [Math.round(this.yawMotorSpeed * 60 / (2 * Math.PI)), 0, 0, 0],
+        current: [Math.round(Math.abs(this.yawMotorTorque) / (60 / (2 * Math.PI * 66)) * 100), 0, 0, 0],
+        voltage: [2420, 0, 0, 0],
+      },
     };
   }
 

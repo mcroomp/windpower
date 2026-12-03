@@ -23,11 +23,9 @@ The 3D rotor retains RPM-driven spin. Each blade separately feathers about its
 spanwise axis using live S1/S2/S3 collective and cyclic travel, sampled at its
 current azimuth relative to the stationary swashplate. A two-line cross centered
 at each blade tip rotates with its pitch to make feathering easier to see.
-The hub and supports do
-not tilt with the swash commands; vehicle attitude still follows its quaternion.
-Blade travel uses the same normalized, servo-derived coordinates as the compact
-instruments, with an illustrative 30-degree scale, not measured blade angles or
-a calibrated linkage model. Without swash telemetry the blades are shown unpitched.
+The hub and supports do not tilt with the swash commands; vehicle attitude still
+follows its quaternion. Blade pitch uses calibrated servo decoding, distinct from
+the compact widgets' normalized travel; see [Blade collective and cyclic](#blade-collective-and-cyclic).
 The camera automatically centers and fits the full swept rotor, including tip crosses, to the viewport,
 with 2% clearance at each edge. It refits on resize and attitude/position changes;
 using the swept envelope avoids zoom pulsing as the blades spin.
@@ -186,13 +184,36 @@ lease and five-second full-scale ramp as the real panel. The simulated bench
 restrains body roll/pitch: arrow keys change the production roll/pitch targets,
 producing sustained cyclic swash and individual blade feathering rather than
 tilting the whole vehicle to cancel the error. Yaw remains free to respond.
-Rotor inertia, speed-dependent vibration, swash outputs, and a simple yaw PID produce
-related telemetry instead of independent random curves. PID gain edits affect
-the synthetic response. Unsupported commands, inputs, and endpoints fail
+Rotor inertia, speed-dependent vibration, actuator outputs, and control feedback produce
+related telemetry instead of independent random curves. A simplified
+arduloop-style cascade runs at 400 Hz: quaternion attitude error produces
+shaped, rate/acceleration-limited body-rate targets, followed by per-axis
+filtered PID + rate feedforward, integrator limits, and actuator anti-windup.
+The cyclic outputs drive the swash telemetry while the rigid bench mount reacts
+roll/pitch torque. Only small rotor-driven vibration tilts the body; this is not
+a free-flight roll/pitch plant. Live `ATC_ANG_*` and `ATC_RAT_*` gains affect the
+actuator response even with the external drive stopped.
+
+Yaw uses an independent finite-torque motor/governor state and rigid 10:1
+gearing, following the structure of the
+[simulation yaw plant](../design/simulation.md#yaw-motor-plant).
+Body yaw rate is motor shaft speed divided by the gear ratio minus rotor
+speed. Thus the external drive can spin the hub while disarmed or with
+compensation disabled; arming alone does not hold heading. In passive mode,
+the yaw rate PID and a simplified servo-output/gyro trim observer command the
+compensator. `ENTER_PASSIVE` accepts a fixed nonnegative trim seed or a negative
+seed for adaptation, following the
+[flight-stack command contract](../design/flight_stack.md#52-yaw-actuator-boundary-and-trim-observer).
+ESC RPM follows actual simulated motor speed, including acceleration and
+coast-down, rather than instantaneously following throttle. Current is an
+illustrative torque-based estimate, not a calibrated electrical model.
+
+Unsupported commands, inputs, and endpoints fail
 explicitly rather than pretending to perform calibration or reboot.
 
 The implementation stays inside [src/demo/](src/demo/):
 [simulator.ts](src/demo/simulator.ts) owns the fake plant,
+[rate-controller.ts](src/demo/rate-controller.ts) owns its simplified rate PID,
 [simulated-backend.ts](src/demo/simulated-backend.ts) owns HTTP-shaped state and
 experiment/motor endpoints, and [journal.ts](src/demo/journal.ts) shares finite
 cursor reads with recorded replay. Only
@@ -207,8 +228,11 @@ safe-off and short simulated runup overrides. Hardware journal samples informed
 the message shapes and approximate bench RPM/rate ranges; this is **not**
 measured telemetry, a calibrated digital twin, ArduPilot/Lua execution, or
 flight-physics validation. Profiles cap local delivery at the model's 100 Hz
-sample rate. Throughput is an estimate at 64 bytes per frame, not real link
-bandwidth. Suspended-tab catch-up and journal memory are bounded. Cameras,
+telemetry sample rate. The controller omits ArduPilot's full target shaping,
+notches, pirouette compensation, spool logic, and EKF; roll/pitch omit detailed
+rotor aerodynamics and tether mechanics. Throughput is an estimate at 64 bytes
+per frame, not real link bandwidth. Suspended-tab catch-up and journal memory
+are bounded. Cameras,
 NTP, physical links, gauge CSVs, onboard logs, and experiment files are not
 implemented; clock/snapshot checks are clearly simulated and no phones are
 connected.
@@ -874,6 +898,36 @@ the total axis-angle error. It intentionally ignores yaw about the rotor axis.
 Position, attitude, target, and RPM are display-only smoothed. The smoothing
 time constant is 80 ms. The rotor holds the last valid RPM through telemetry
 gaps; disconnects and generation changes clear reconstructed state.
+
+### Blade collective and cyclic
+
+The shared live/demo rotor feathers each blade about its own span, rather than
+tilting the whole disk to represent cyclic. The pose comes from received
+`SERVO_OUTPUT_RAW` outputs 1–3 on port 0, not attitude targets or keyboard
+commands, and remains visible during disarmed swash setup.
+
+The H3-120 inverse in [swashplate.ts](src/swashplate.ts) first undoes each
+servo's trim, reversal and optional `H_SW_LIN_SVO` correction, then recovers
+roll/pitch cyclic and collective with `H_SW_COL_DIR` and `H_COL_MIN/MAX`.
+Collective is mapped to `H_COL_ANG_MIN/MAX`; cyclic uses the estimated 0.3 rad
+per normalized unit from the rotor definition. Each blade receives collective
+plus the azimuth-dependent cyclic harmonic used by
+[the simulation swash model](../simulation/swashplate.py).
+The mesh, outline, blade-identification dots and tip crosses feather together;
+housings and hub structure remain rigid.
+
+Calibration is read from the vehicle on connection/reconnection and generation
+changes, with subsequent `PARAM_VALUE` updates applied live. The synthetic demo
+uses the same path against its editable local parameter map; the experiment
+snapshot is separate. Servo-pose changes use the same 80 ms display smoothing.
+Missing or unsupported calibration is reported in the terminal without guessed
+defaults. Until calibration and valid outputs arrive, or after one second
+without valid servo telemetry, the blades are drawn unfeathered. Disconnects
+and generation changes clear the reconstruction.
+
+This is an inferred visualization of reported actuator outputs, not measured
+blade travel, flap deflection, aerodynamic flapping or mechanical clearance.
+The estimated cyclic scale is not a calibrated model of the Kaman linkage.
 
 ## Yaw panel
 

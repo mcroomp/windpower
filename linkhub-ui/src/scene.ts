@@ -1,10 +1,9 @@
 import * as THREE from "three";
-import { buildAirframe, updateBladePitch } from "./airframe";
+import { buildAirframe, updateRotorPose } from "./airframe";
 import { fitRotorCamera } from "./rotor-framing";
-import { swashControlPositions, type SwashControlPositions } from "./swashplate";
+import type { MessageRecord, ParameterResult } from "./types";
 import type { TelemetryStore } from "./telemetry";
-import type { MessageRecord } from "./types";
-import { numberField, VehicleMotion } from "./vehicle-motion";
+import { VehicleMotion } from "./vehicle-motion";
 import type { TargetDirectionError } from "./vehicle-motion";
 
 export interface VehicleSceneOptions {
@@ -31,15 +30,16 @@ export class VehicleScene {
   private dirty = true;
   private observer: ResizeObserver;
   private readonly motion = new VehicleMotion();
-  private swash: SwashControlPositions | null = null;
   private readonly targetOrigin = new THREE.Vector3();
   private readonly rotorAxis = new THREE.Vector3();
   private readonly previousRotorAxis = new THREE.Vector3(0, 1, 0);
   private readonly unsubscribe: (() => void)[];
+  private swashError: string | null = null;
 
   constructor(
     private readonly container: HTMLElement,
     telemetry: TelemetryStore,
+    private readonly reportError: (message: string) => void,
     options: VehicleSceneOptions = {},
   ) {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -106,6 +106,30 @@ export class VehicleScene {
     this.animate();
   }
 
+  configureSwash(parameters: ReadonlyMap<string, ParameterResult>): void {
+    try {
+      this.motion.configureSwash(parameters);
+      this.swashError = null;
+    } catch (error) {
+      this.reportSwashError(error);
+    }
+    this.dirty = true;
+  }
+
+  private accept(record: MessageRecord): void {
+    try {
+      this.motion.accept(record, performance.now());
+    } catch (error) {
+      this.reportSwashError(error);
+    }
+  }
+
+  private reportSwashError(error: unknown): void {
+    const message = `Blade pitch unavailable: ${error instanceof Error ? error.message : String(error)}`;
+    if (this.swashError !== message) this.reportError(message);
+    this.swashError = message;
+  }
+
   get hasCaptureTarget(): boolean {
     return this.motion.targetVisible;
   }
@@ -144,21 +168,9 @@ export class VehicleScene {
     this.vehicle.add(this.airframe.root);
   }
 
-  private accept(record: MessageRecord): void {
-    this.motion.accept(record, performance.now());
-    if (record.direction !== "rx" || record.message !== "SERVO_OUTPUT_RAW" || record.fields.port !== 0) {
-      return;
-    }
-    const servo1 = numberField(record, "servo1_raw");
-    const servo2 = numberField(record, "servo2_raw");
-    const servo3 = numberField(record, "servo3_raw");
-    this.swash = servo1 === null || servo2 === null || servo3 === null
-      ? null : swashControlPositions(servo1, servo2, servo3);
-  }
-
   private reset(): void {
     this.motion.reset();
-    this.swash = null;
+    this.swashError = null;
   }
 
   private onVisibilityChange = (): void => {
@@ -206,13 +218,7 @@ export class VehicleScene {
       + this.motion.rotorRpm * 2 * Math.PI / 60 * elapsed
     )
       % (2 * Math.PI);
-    if (this.airframe.rotor.rotation.y !== this.spin) {
-      this.airframe.rotor.rotation.y = this.spin;
-      changed = true;
-    }
-    if (updateBladePitch(this.airframe, this.swash)) {
-      changed = true;
-    }
+    changed = updateRotorPose(this.airframe, this.spin, this.motion.bladePitch) || changed;
     if (fitRotorCamera(this.camera, this.airframe.rotor)) {
       changed = true;
     }
