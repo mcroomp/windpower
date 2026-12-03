@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { buildAirframe, ROTOR } from "../src/airframe";
+import { buildAirframe, ROTOR, ROTOR_BOUNDS, updateBladePitch } from "../src/airframe";
+import { swashControlPositions } from "../src/swashplate";
 import { VehicleMotion } from "../src/vehicle-motion";
 
 describe("buildAirframe", () => {
@@ -18,7 +19,7 @@ describe("buildAirframe", () => {
     const bounds = new THREE.Box3().setFromObject(rotor);
     const reach = Math.max(bounds.max.x, bounds.max.z, -bounds.min.x, -bounds.min.z);
     expect(reach).toBeCloseTo(ROTOR.radiusM, 2);
-    expect(bounds.max.y - bounds.min.y).toBeLessThan(0.2);
+    expect(bounds.max.y - bounds.min.y).toBeLessThanOrEqual(2 * ROTOR_BOUNDS.halfHeight + 1e-6);
   });
 
   it("spins only the rotor, leaving the instrument bay stationary", () => {
@@ -59,6 +60,91 @@ describe("buildAirframe", () => {
     const { textures } = buildAirframe();
     expect(textures).toHaveLength(1);
     expect(textures[0]).toBeInstanceOf(THREE.DataTexture);
+  });
+
+  it("centers a two-line cross at each blade tip and feathers it with the blade", () => {
+    const airframe = buildAirframe();
+    updateBladePitch(airframe, { cyclicLeftRight: 0.6, cyclicUpDown: -0.3, collectiveUpDown: 0.5 });
+    airframe.root.updateMatrixWorld(true);
+    airframe.blades.forEach((blade) => {
+      const cross = blade.getObjectByName("blade-tip-cross");
+      if (!(cross instanceof THREE.LineSegments)) throw new Error("Missing blade-tip cross");
+      expect(cross.parent).toBe(blade);
+      const vertices = cross.geometry.getAttribute("position");
+      expect(vertices.count).toBe(4);
+      const points = Array.from({ length: 4 }, (_, index) =>
+        new THREE.Vector3().fromBufferAttribute(vertices, index).applyMatrix4(cross.matrixWorld));
+      const center = cross.getWorldPosition(new THREE.Vector3());
+      const tip = blade.localToWorld(new THREE.Vector3(ROTOR.radiusM, 0, 0));
+      expect(center.distanceTo(tip)).toBeLessThan(1e-10);
+      expect(points[0]!.clone().add(points[1]!).multiplyScalar(0.5).distanceTo(tip)).toBeLessThan(1e-10);
+      expect(points[2]!.clone().add(points[3]!).multiplyScalar(0.5).distanceTo(tip)).toBeLessThan(1e-10);
+      const horizontal = points[1]!.clone().sub(points[0]!).normalize();
+      const vertical = points[3]!.clone().sub(points[2]!).normalize();
+      expect(horizontal.dot(vertical)).toBeCloseTo(0, 10);
+      expect(horizontal.y).toBeCloseTo(-Math.sin(blade.rotation.x), 8);
+      expect(vertical.y).toBeCloseTo(Math.cos(blade.rotation.x), 8);
+    });
+  });
+
+  it("feathers every blade equally for collective without moving the hub or supports", () => {
+    const airframe = buildAirframe();
+    const controls = swashControlPositions(1767, 1767, 1767);
+    const supports = airframe.rotor.children.flatMap((arm) => arm.children)
+      .filter((part) => !(part instanceof THREE.Group));
+    airframe.root.updateMatrixWorld(true);
+    const before = supports.map((part) => part.matrixWorld.clone());
+    expect(updateBladePitch(airframe, controls)).toBe(true);
+    airframe.root.updateMatrixWorld(true);
+    for (const blade of airframe.blades) {
+      expect(blade.rotation.x).toBeCloseTo(Math.PI / 12, 10);
+      expect(blade.rotation.y).toBe(0);
+      expect(blade.rotation.z).toBe(0);
+    }
+    expect(airframe.root.rotation.toArray()).toEqual([0, 0, 0, "XYZ"]);
+    expect(airframe.rotor.rotation.toArray()).toEqual([0, 0, 0, "XYZ"]);
+    supports.forEach((part, index) => {
+      expect(part.matrixWorld.elements).toEqual(before[index]!.elements);
+    });
+    expect(airframe.rotor.getObjectByName("blade-mark-top")?.parent).toBe(airframe.blades[0]);
+    expect(airframe.rotor.getObjectByName("blade-mark-bottom")?.parent).toBe(airframe.blades[0]);
+    expect(updateBladePitch(airframe, controls)).toBe(false);
+  });
+
+  it.each([
+    { cyclicLeftRight: 0.6, cyclicUpDown: 0, expected: [0.3, 0, -0.3, 0] },
+    { cyclicLeftRight: 0, cyclicUpDown: 0.6, expected: [0, 0.3, 0, -0.3] },
+  ])("samples cyclic at each blade azimuth: $expected", ({ expected, ...cyclic }) => {
+    const airframe = buildAirframe();
+    updateBladePitch(airframe, { ...cyclic, collectiveUpDown: 0.2 });
+    airframe.blades.forEach((blade, index) => {
+      expect(blade.rotation.x).toBeCloseTo((0.2 + expected[index]!) * Math.PI / 6, 10);
+    });
+    airframe.rotor.rotation.y = Math.PI / 2;
+    updateBladePitch(airframe, { ...cyclic, collectiveUpDown: 0.2 });
+    airframe.blades.forEach((blade, index) => {
+      expect(blade.rotation.x).toBeCloseTo((0.2 + expected[(index + 1) % 4]!) * Math.PI / 6, 10);
+    });
+    expect(airframe.rotor.rotation.y).toBe(Math.PI / 2);
+    expect(airframe.rotor.rotation.x).toBe(0);
+    expect(airframe.rotor.rotation.z).toBe(0);
+  });
+
+  it("keeps the spanwise axis fixed while feathering and clears pitch when swash data is unavailable", () => {
+    const airframe = buildAirframe();
+    const blade = airframe.blades[0]!;
+    const axis = () => new THREE.Vector3(1, 0, 0)
+      .applyQuaternion(blade.getWorldQuaternion(new THREE.Quaternion()));
+    const normal = () => new THREE.Vector3(0, 1, 0)
+      .applyQuaternion(blade.getWorldQuaternion(new THREE.Quaternion()));
+    airframe.rotor.rotation.y = 0.7;
+    const beforeAxis = axis();
+    const beforeNormal = normal();
+    updateBladePitch(airframe, { cyclicLeftRight: 0.4, cyclicUpDown: -0.2, collectiveUpDown: 0.5 });
+    expect(axis().distanceTo(beforeAxis)).toBeLessThan(1e-10);
+    expect(normal().distanceTo(beforeNormal)).toBeGreaterThan(0.1);
+    expect(updateBladePitch(airframe, null)).toBe(true);
+    for (const part of airframe.blades) expect(part.rotation.x).toBe(0);
   });
 
   it("points the antenna and black arrow outward on the FRD -X side, perpendicular to the axle, and follows device tilt", () => {

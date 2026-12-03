@@ -122,12 +122,12 @@ export class DemoSimulator {
     const previousRoll = this.roll;
     const previousPitch = this.pitch;
     const previousYawRate = this.yawRate;
-    // Rotor-speed-dependent vibration keeps attitude, derivatives and charts coherent.
+    // The bench restrains roll/pitch; target errors drive swash travel, not free-flight tilt.
     const vibration = passive ? Math.min(1, this.rotorRpm / 120) * 0.004 : 0;
     const frequency = 2 * Math.PI * 1.2;
     const blend = -Math.expm1(-dt / 0.35);
-    this.roll += (this.target.roll + vibration * Math.sin(time * frequency) - this.roll) * blend;
-    this.pitch += (this.target.pitch + vibration * Math.cos(time * frequency) - this.pitch) * blend;
+    this.roll += (this.anchor.roll + vibration * Math.sin(time * frequency) - this.roll) * blend;
+    this.pitch += (this.anchor.pitch + vibration * Math.cos(time * frequency) - this.pitch) * blend;
     if (dt > 0) {
       this.rollRate = (this.roll - previousRoll) / dt;
       this.pitchRate = (this.pitch - previousPitch) / dt;
