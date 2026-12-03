@@ -174,7 +174,9 @@ is demo-only, is absent from recorded replay, and can be restarted by refreshing
 (which also resets the synthetic experiment).
 It first explains RAWES's wind-driven rotor kite and ground-generator pumping
 cycle, the purpose of the bench interface, and how the synthetic bench differs
-from flight. A UI/panel overview follows, then the **Cameras** dialog and a sample
+from flight. It identifies the real kit's ArduPilot traditional-helicopter
+configuration, distinct from the demo's simplified controller.
+A UI/panel overview follows, then the **Cameras** dialog and a sample
 QR before experiment creation.
 The QR encodes a demo message, not a pairing URL: it does not connect a phone,
 request camera access, or record video. The guide explains the real same-network

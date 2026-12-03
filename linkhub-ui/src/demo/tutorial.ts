@@ -7,6 +7,11 @@ const STEPS = [
       Wind makes the rotor autorotate; no flight motor drives the main rotor.
       As the kite pulls tether out, a winch drives a generator on the ground.
       The tether is then reeled back in at lower energy cost and the cycle repeats.
+      <p>The real kit is controlled by <b>ArduPilot in its traditional-helicopter
+      configuration</b> (classic helicopter control), with RAWES Lua behavior.
+      It controls collective and cyclic through the swashplate, and yaw through
+      the instrument bay's counter-rotation motor, rather than flying as a
+      multirotor.</p>
       <p>This LinkHub interface is used for bench testing, live telemetry,
       servo/control setup, and documenting experiments with synchronized data
       and camera recordings on the real system.</p>
