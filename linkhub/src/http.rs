@@ -1,10 +1,4 @@
-use std::{
-    collections::HashMap,
-    net::{IpAddr, SocketAddr},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -29,7 +23,8 @@ use uuid::Uuid;
 use crate::{
     csv_ingest::{CsvBatchResult, CsvError, CsvMapping, CsvStore, MAX_CSV_BYTES},
     experiment::{
-        CameraConfig, ExperimentConfig, ExperimentError, ExperimentStore, ExperimentVehicle,
+        CameraCapture, CameraConfig, ExperimentConfig, ExperimentError, ExperimentStore,
+        ExperimentVehicle,
     },
     journal::{JournalError, JournalHandle, TimeWindow},
     mavlink::{LinkError, LinkStatus, MavlinkLinkHandle},
@@ -320,6 +315,7 @@ pub fn router_with_motor_and_static(
         .route("/v1/experiment/stop", axum::routing::post(stop_experiment))
         .route("/v1/experiment/mark", axum::routing::post(mark_experiment))
         .route("/v1/camera", get(camera_status))
+        .route("/v1/camera/{stream}/preview", get(camera_preview))
         .route(
             "/v1/camera/{stream}",
             axum::routing::delete(camera_disconnect),
@@ -1621,13 +1617,8 @@ async fn camera_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>
     let store = require_experiments(&state)?;
     let url = match state.camera {
         None => Err("HTTPS is off; start LinkHub with --https-port for phone cameras".to_owned()),
-        Some(camera) => crate::tls::lan_host(camera.listen).map(|host| {
-            let authority = match host.parse::<IpAddr>() {
-                Ok(address) => SocketAddr::new(address, camera.https_port).to_string(),
-                Err(_) => format!("{host}:{}", camera.https_port),
-            };
-            format!("https://{authority}/camera")
-        }),
+        Some(camera) => crate::tls::lan_url(camera.address, camera.https_port, "https")
+            .map(|url| format!("{url}/camera")),
     };
     let (url, reason) = match url {
         Ok(url) => (Some(url), None),
@@ -1661,6 +1652,7 @@ struct CameraHeartbeat {
     label: String,
     #[serde(default)]
     recording: Option<Uuid>,
+    capture: Option<CameraCapture>,
 }
 
 async fn camera_heartbeat(
@@ -1672,8 +1664,23 @@ async fn camera_heartbeat(
         &stream,
         &heartbeat.label,
         heartbeat.recording,
+        heartbeat.capture,
     )?;
     Ok(Json(json!({ "active": active })))
+}
+
+async fn camera_preview(
+    State(state): State<Arc<AppState>>,
+    Path(stream): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let phone = require_experiments(&state)?
+        .camera(&stream)
+        .ok_or_else(|| ApiError::NotFound("Camera is not connected".to_owned()))?;
+    let image = phone.capture.and_then(|capture| capture.preview);
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(json!({ "image": image })),
+    ))
 }
 
 async fn camera_disconnect(
@@ -2216,7 +2223,7 @@ mod tests {
                 Some(ExperimentConfig {
                     directory: temp.path().join("experiments"),
                     camera: Some(CameraConfig {
-                        listen: listen.parse().unwrap(),
+                        address: listen.parse().unwrap(),
                         https_port: 9443,
                     }),
                 }),
@@ -2249,7 +2256,7 @@ mod tests {
             Some(ExperimentConfig {
                 directory: temp.path().join("experiments"),
                 camera: Some(CameraConfig {
-                    listen: "192.168.1.20".parse().unwrap(),
+                    address: "192.168.1.20".parse().unwrap(),
                     https_port: 9443,
                 }),
             }),
@@ -2267,7 +2274,7 @@ mod tests {
             Request::post("/v1/camera/phone1/heartbeat")
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"label":"Tripod","recording":{recording}}}"#
+                    r#"{{"label":"Tripod","recording":{recording},"capture":{{"width":1280,"height":720,"frame_rate":60,"preview":"data:image/jpeg;base64,/9j/2Q=="}}}}"#
                 )))
                 .unwrap()
         };
@@ -2282,6 +2289,36 @@ mod tests {
         assert_eq!(idle["active"], Value::Null);
         let (_, camera) = camera_status().await;
         assert_eq!(camera["phones"][0]["label"], "Tripod");
+        assert_eq!(
+            camera["phones"][0]["capture"],
+            json!({"width": 1280, "height": 720, "frame_rate": 60.0})
+        );
+        let (status, preview) = json_response(
+            &app,
+            Request::get("/v1/camera/phone1/preview")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(preview["image"], "data:image/jpeg;base64,/9j/2Q==");
+        for image in [
+            "data:image/svg+xml;base64,PHN2Zz4=".to_owned(),
+            "data:image/jpeg;base64,invalid!".to_owned(),
+            format!("data:image/jpeg;base64,{}", "A".repeat(128 * 1024)),
+        ] {
+            let (status, _) = json_response(
+                &app,
+                Request::post("/v1/camera/phone1/heartbeat")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"capture": {"preview": image}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
         let (_, disconnected) = json_response(
             &app,
             Request::delete("/v1/camera/phone1")
@@ -2292,6 +2329,14 @@ mod tests {
         assert_eq!(disconnected["removed"], true);
         let (_, camera) = camera_status().await;
         assert_eq!(camera["phones"], json!([]));
+        let (status, _) = json_response(
+            &app,
+            Request::get("/v1/camera/phone1/preview")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         json_response(&app, heartbeat("null")).await;
 
         let (_, started) = json_response(

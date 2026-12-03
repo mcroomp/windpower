@@ -3,7 +3,11 @@
 //! camera page is served over HTTPS with a certificate LinkHub generates and
 //! keeps under `<data-dir>/tls/` so phones accept it once per host set.
 
-use std::{io, net::IpAddr, path::Path};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    path::Path,
+};
 
 use axum_server::tls_rustls::RustlsConfig;
 use tokio::fs;
@@ -11,6 +15,50 @@ use tokio::fs;
 const CERT_FILE: &str = "cert.pem";
 const KEY_FILE: &str = "key.pem";
 const HOSTS_FILE: &str = "hosts.txt";
+
+/// Resolves an IP advertisement once, without changing the server's bind address.
+pub fn advertised_address(listen: IpAddr, use_ip: bool) -> io::Result<IpAddr> {
+    if !use_ip || !listen.is_unspecified() {
+        return Ok(listen);
+    }
+    let target = match listen {
+        IpAddr::V4(_) => SocketAddr::new(Ipv4Addr::new(192, 0, 2, 1).into(), 9),
+        IpAddr::V6(_) => SocketAddr::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(), 9),
+    };
+    let address = local_address_for(target).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot determine local address for --ip: {error}; select an interface with --listen IP"),
+        )
+    })?;
+    if address.is_loopback() || address.is_unspecified() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no LAN address available for --ip; select an interface with --listen IP",
+        ));
+    }
+    Ok(address)
+}
+
+fn local_address_for(target: SocketAddr) -> io::Result<IpAddr> {
+    let bind = match target {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(bind, 0))?;
+    // UDP connect selects an OS route without sending a packet.
+    socket.connect(target)?;
+    Ok(socket.local_addr()?.ip())
+}
+
+pub fn lan_url(address: IpAddr, port: u16, scheme: &str) -> Result<String, String> {
+    let host = lan_host(address)?;
+    let authority = match host.parse::<IpAddr>() {
+        Ok(address) => SocketAddr::new(address, port).to_string(),
+        Err(_) => format!("{host}:{port}"),
+    };
+    Ok(format!("{scheme}://{authority}"))
+}
 
 /// The address phones should use to reach a server listening on `listen`.
 pub fn lan_host(listen: IpAddr) -> Result<String, String> {
@@ -75,6 +123,28 @@ pub async fn load_or_create(directory: &Path, listen: IpAddr) -> io::Result<Rust
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ip_advertising_preserves_explicit_addresses_and_hostname_defaults() {
+        for listen in ["127.0.0.1", "::1", "192.168.1.20", "2001:db8::1"] {
+            let listen = listen.parse().unwrap();
+            for use_ip in [false, true] {
+                assert_eq!(advertised_address(listen, use_ip).unwrap(), listen);
+            }
+        }
+        for listen in ["0.0.0.0", "::"] {
+            let listen = listen.parse().unwrap();
+            assert_eq!(advertised_address(listen, false).unwrap(), listen);
+        }
+    }
+
+    #[test]
+    fn local_address_selection_uses_the_route_to_the_destination() {
+        assert_eq!(
+            local_address_for("127.0.0.1:9".parse().unwrap()).unwrap(),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+    }
 
     #[test]
     fn loopback_listen_has_no_lan_host() {
@@ -170,5 +240,51 @@ mod tests {
             std::fs::read_to_string(temp.path().join(CERT_FILE)).unwrap(),
             first
         );
+    }
+
+    #[tokio::test]
+    async fn certificate_authenticates_the_advertised_ipv4_and_ipv6_addresses() {
+        use rustls::{
+            client::danger::ServerCertVerifier,
+            pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+        };
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let temp = tempfile::tempdir().unwrap();
+        for host in ["192.0.2.10", "2001:db8::1"] {
+            load_or_create(temp.path(), host.parse().unwrap())
+                .await
+                .unwrap();
+            let pem = fs::read(temp.path().join(CERT_FILE)).await.unwrap();
+            let certificate = CertificateDer::from_pem_slice(&pem).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(certificate.clone()).unwrap();
+            let verifier =
+                rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(roots))
+                    .build()
+                    .unwrap();
+            assert!(
+                verifier
+                    .verify_server_cert(
+                        &certificate,
+                        &[],
+                        &ServerName::try_from(host).unwrap(),
+                        &[],
+                        UnixTime::now(),
+                    )
+                    .is_ok()
+            );
+            assert!(
+                verifier
+                    .verify_server_cert(
+                        &certificate,
+                        &[],
+                        &ServerName::try_from("192.0.2.11").unwrap(),
+                        &[],
+                        UnixTime::now(),
+                    )
+                    .is_err()
+            );
+        }
     }
 }

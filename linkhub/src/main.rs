@@ -73,6 +73,10 @@ enum Command {
         dronebridge_url: Option<String>,
         #[arg(long, default_value = "127.0.0.1")]
         listen: String,
+        /// Advertise a route-selected local IP instead of the .local computer name.
+        /// Does not change the bind address; an explicit --listen IP takes precedence.
+        #[arg(long)]
+        ip: bool,
         #[arg(long, default_value_t = 8999)]
         port: u16,
         /// Also serve the API and UI over HTTPS on this port with a
@@ -151,6 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             connection,
             dronebridge_url,
             listen,
+            ip,
             port,
             https_port,
             data_dir,
@@ -220,12 +225,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             journal.append_diagnostic(startup_event(run_id)).await?;
 
             let listen: IpAddr = listen.parse()?;
+            let advertised_address = tls::advertised_address(listen, ip)?;
             let bind = SocketAddr::new(listen, port);
             let listener = TcpListener::bind(bind).await?;
             let https = match https_port {
                 Some(https_port) => {
                     let _ = rustls::crypto::ring::default_provider().install_default();
-                    let config = tls::load_or_create(&data_dir.join("tls"), listen).await?;
+                    let config =
+                        tls::load_or_create(&data_dir.join("tls"), advertised_address).await?;
                     let https_bind = SocketAddr::new(listen, https_port);
                     let https_listener = std::net::TcpListener::bind(https_bind)?;
                     https_listener.set_nonblocking(true)?;
@@ -249,13 +256,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 motor.clone(),
                 Some(ExperimentConfig {
                     directory: data_dir.join("experiments"),
-                    camera: https_port.map(|https_port| CameraConfig { listen, https_port }),
+                    camera: https_port.map(|https_port| CameraConfig {
+                        address: advertised_address,
+                        https_port,
+                    }),
                 }),
                 static_dir,
                 no_cache,
                 csv_mapping,
             );
             tracing::info!(%bind, %run_id, "LinkHub listening");
+            if !advertised_address.is_loopback() {
+                for (scheme, port) in [Some(("http", port)), https_port.map(|port| ("https", port))]
+                    .into_iter()
+                    .flatten()
+                {
+                    match tls::lan_url(advertised_address, port, scheme) {
+                        Ok(url) => tracing::info!(%url, "LinkHub LAN access"),
+                        Err(reason) => tracing::warn!(%reason, "LinkHub LAN URL unavailable"),
+                    }
+                }
+            }
             let https_handle = axum_server::Handle::new();
             let https_task = match https {
                 Some((https_bind, https_listener, config)) => {
@@ -656,6 +677,19 @@ mod tests {
                 _ => panic!("unexpected command"),
             };
             assert_eq!(url.as_deref(), Some("http://192.168.9.143"));
+        }
+    }
+
+    #[test]
+    fn ip_advertising_is_opt_in_for_serve() {
+        for (arguments, expected) in [
+            (vec!["linkhub", "serve"], false),
+            (vec!["linkhub", "serve", "--ip"], true),
+        ] {
+            let Command::Serve { ip, .. } = Args::try_parse_from(arguments).unwrap().command else {
+                panic!("expected serve command");
+            };
+            assert_eq!(ip, expected);
         }
     }
 

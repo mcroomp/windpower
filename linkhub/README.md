@@ -185,6 +185,7 @@ Defaults come from `linkhub\src\main.rs`.
 | `--connection` | `auto` | `tcp:IP:PORT`, `udp:IP:PORT` (remote peer), `udpin:IP:PORT` (local listener), `ble:DEVICE_NAME_OR_ADDRESS`, bare `IP:PORT` (TCP), `auto`, or a serial-port restriction such as `COM7` / `serial:COM7`. Serial values still go through heartbeat-based discovery. |
 | `--dronebridge-url` | unset | Exclusive DroneBridge HTTP origin, e.g. `http://192.168.9.143`. Requires `udp:`. Clears ALL UDP clients and the saved target on graceful stop, then verifies an empty list. Also available through `LINKHUB_DRONEBRIDGE_URL` and on `test-connection`. |
 | `--listen` | `127.0.0.1` | HTTP/HTTPS bind address. `run_linkhub_ui.cmd` uses `0.0.0.0` so LAN phones can connect. |
+| `--ip` | off | Use a route-selected local IP instead of `<computername>.local` for wildcard listeners. Startup URLs, the HTTPS certificate, and the camera URL/QR code use the same address. Does not change the bind; explicit `--listen IP` takes precedence. |
 | `--port` | `8999` | HTTP port. |
 | `--https-port` | unset | Also serve over HTTPS with a self-signed certificate kept in `<data-dir>\tls\` (needed for phone cameras). Also `LINKHUB_HTTPS_PORT`; `run_linkhub_ui.cmd` uses `9443`. |
 | `--data-dir` | `linkhub-data` | Parent directory where each run creates `<run-id>\run.json` and `<run-id>\journal\`. |

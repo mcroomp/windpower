@@ -9,7 +9,7 @@
   main { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
   video { width: 100%; max-height: 60vh; background: #000; border-radius: 8px; }
   label { display: flex; gap: 8px; align-items: center; }
-  input { flex: 1; font: inherit; padding: 8px; border-radius: 6px; border: 1px solid #444; background: #222; color: #eee; }
+  input, select { flex: 1; min-width: 0; font: inherit; padding: 8px; border-radius: 6px; border: 1px solid #444; background: #222; color: #eee; }
   button { font: inherit; font-weight: 600; padding: 14px; border: 0; border-radius: 8px; color: #fff; background: #1f6feb; }
   button:disabled { opacity: 0.4; }
   #disconnect { background: #8b2c2c; }
@@ -26,7 +26,29 @@
 <main id="camera">
   <h1>LinkHub camera</h1>
   <label>Name <input id="label" maxlength="40" autocomplete="off"></label>
+  <label>Resolution <select id="resolution">
+    <option value="auto">Auto (prefer 1080p)</option>
+    <option value="640x480">480p (640 × 480)</option>
+    <option value="1280x720">720p (1280 × 720)</option>
+    <option value="1920x1080">1080p (1920 × 1080)</option>
+    <option value="2560x1440">1440p (2560 × 1440)</option>
+    <option value="3840x2160">4K (3840 × 2160)</option>
+  </select></label>
+  <label>Frame rate <select id="frame-rate">
+    <option value="auto">Auto</option>
+    <option value="15">15 fps</option>
+    <option value="24">24 fps</option>
+    <option value="25">25 fps</option>
+    <option value="30">30 fps</option>
+    <option value="50">50 fps</option>
+    <option value="60">60 fps</option>
+    <option value="120">120 fps</option>
+    <option value="240">240 fps</option>
+  </select></label>
+  <div id="capability-status" role="status">Enable the camera to check supported ranges.</div>
   <button id="enable" type="button">Enable camera</button>
+  <button id="apply-settings" type="button" hidden>Apply camera settings</button>
+  <div id="capture-settings" aria-live="polite"></div>
   <video id="preview" autoplay muted playsinline></video>
   <div id="state">Camera off</div>
   <div id="status">Tap Enable camera. This phone then records automatically whenever a LinkHub experiment is running.</div>
@@ -47,16 +69,27 @@ const deviceId = localStorage.getItem("linkhub-camera-id") || randomHex(4);
 localStorage.setItem("linkhub-camera-id", deviceId);
 
 const labelInput = document.getElementById("label");
+const resolutionSelect = document.getElementById("resolution");
+const frameRateSelect = document.getElementById("frame-rate");
+const capabilityStatus = document.getElementById("capability-status");
+const applySettingsButton = document.getElementById("apply-settings");
+const captureSettingsLine = document.getElementById("capture-settings");
 const enableButton = document.getElementById("enable");
 const preview = document.getElementById("preview");
+const thumbnail = document.createElement("canvas");
 const stateLine = document.getElementById("state");
 const statusLine = document.getElementById("status");
 const disconnectButton = document.getElementById("disconnect");
 const DISCONNECTED_KEY = "linkhub-camera-disconnected";
 labelInput.value = localStorage.getItem("linkhub-camera-label") || `Phone ${deviceId.slice(0, 4)}`;
 labelInput.addEventListener("change", () => localStorage.setItem("linkhub-camera-label", labelInput.value.trim()));
+for (const select of [resolutionSelect, frameRateSelect]) {
+  const saved = localStorage.getItem(`linkhub-camera-${select.id}`);
+  if (saved !== null) select.value = saved;
+}
 
 let mediaStream = null;
+let configuringCamera = false;
 let wakeLock = null;
 let heartbeatTimer = null;
 let heartbeatInFlight = Promise.resolve();
@@ -74,7 +107,21 @@ function show(text, error = false) {
   statusLine.className = error ? "error" : "";
 }
 
+function errorDetail(error) {
+  return error.constraint ? `${error.name} (${error.constraint})` : error.message || error.name || String(error);
+}
+
 function renderState() {
+  const settingsDisabled = configuringCamera || disconnecting || recorder !== null;
+  resolutionSelect.disabled = settingsDisabled;
+  frameRateSelect.disabled = settingsDisabled;
+  applySettingsButton.disabled = settingsDisabled;
+  applySettingsButton.hidden = !mediaStream;
+  disconnectButton.disabled = configuringCamera || disconnecting;
+  const settings = mediaStream?.getVideoTracks()[0]?.getSettings();
+  captureSettingsLine.textContent = settings
+    ? `Capturing ${settings.width && settings.height ? `${settings.width} × ${settings.height}` : "resolution unavailable"} · ${settings.frameRate ? `${Number(settings.frameRate.toFixed(2))} fps` : "frame rate unavailable"}`
+    : "";
   if (!mediaStream) {
     stateLine.textContent = "Camera off";
     stateLine.className = "";
@@ -169,19 +216,57 @@ async function sendHeartbeat() {
       method: "POST",
       cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ label: labelInput.value, recording: recording ? recording.experimentId : null }),
+      body: JSON.stringify({
+        label: labelInput.value,
+        recording: recording ? recording.experimentId : null,
+        capture: captureDetails(),
+      }),
     });
     if (!response.ok) throw new Error(`LinkHub returned ${response.status}`);
     const { active } = await response.json();
     if (disconnecting) return;
     if (recording && (!active || active.id !== recording.experimentId)) {
       stopRecording();
-    } else if (!recorder && mediaStream && active && !rejected.has(active.id)) {
+    } else if (!recorder && mediaStream && !configuringCamera && active && !rejected.has(active.id)) {
       startRecording(active);
     }
   } catch (error) {
     if (!disconnecting) show(`LinkHub unreachable: ${error.message}`, true);
   }
+}
+
+function captureDetails() {
+  const settings = mediaStream?.getVideoTracks()[0]?.getSettings();
+  if (!settings) return null;
+  let image = null;
+  if (preview.readyState >= 2 && preview.videoWidth && preview.videoHeight) {
+    try {
+      let scale = Math.min(1, 480 / Math.max(preview.videoWidth, preview.videoHeight));
+      while (true) {
+        thumbnail.width = Math.max(1, Math.round(preview.videoWidth * scale));
+        thumbnail.height = Math.max(1, Math.round(preview.videoHeight * scale));
+        const context = thumbnail.getContext("2d");
+        if (!context) throw new Error("Camera preview canvas is unavailable");
+        context.drawImage(preview, 0, 0, thumbnail.width, thumbnail.height);
+        const frame = thumbnail.toDataURL("image/jpeg", 0.6);
+        if (!frame.startsWith("data:image/jpeg;base64,")) throw new Error("JPEG previews are not supported");
+        if (frame.length <= 128 * 1024) {
+          image = frame;
+          break;
+        }
+        if (thumbnail.width === 1 && thumbnail.height === 1) throw new Error("Preview exceeds 128 KiB");
+        scale *= 0.75;
+      }
+    } catch (error) {
+      show(`Camera preview unavailable: ${errorDetail(error)}. Experiment recording can continue.`, true);
+    }
+  }
+  return {
+    width: settings.width ?? null,
+    height: settings.height ?? null,
+    frame_rate: settings.frameRate ?? null,
+    preview: image,
+  };
 }
 
 function heartbeat() {
@@ -194,6 +279,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** Finishes any recording, releases the camera and unregisters this phone. */
 async function disconnect() {
   disconnecting = true;
+  renderState();
   disconnectButton.disabled = true;
   clearInterval(heartbeatTimer);
   heartbeatTimer = null;
@@ -240,14 +326,92 @@ function cameraLost() {
   preview.srcObject = null;
   enableButton.disabled = false;
   enableButton.hidden = false;
+  filterCaptureOptions();
   show("The camera stopped. Tap Enable camera to continue.", true);
   renderState();
 }
 
-async function enableCamera() {
-  enableButton.disabled = true;
-  const video = { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } };
+function filterCaptureOptions() {
+  for (const select of [resolutionSelect, frameRateSelect]) {
+    for (const option of select.options) option.disabled = false;
+  }
+  capabilityStatus.className = "";
+  const track = mediaStream?.getVideoTracks()[0];
+  if (!track) {
+    capabilityStatus.textContent = "Enable the camera to check supported ranges.";
+    return;
+  }
+  capabilityStatus.textContent = "Camera ranges are unavailable; settings are checked when applied.";
+  if (typeof track.getCapabilities !== "function") return;
+  let capabilities;
   try {
+    capabilities = track.getCapabilities();
+  } catch (error) {
+    capabilityStatus.className = "error";
+    capabilityStatus.textContent = `Camera ranges unavailable: ${errorDetail(error)}. Settings are checked when applied.`;
+    return;
+  }
+  const inRange = (value, range) =>
+    (range?.min === undefined || value >= range.min) && (range?.max === undefined || value <= range.max);
+  for (const option of resolutionSelect.options) {
+    if (option.value === "auto") continue;
+    const [width, height] = option.value.split("x").map(Number);
+    option.disabled = !inRange(width, capabilities.width) || !inRange(height, capabilities.height);
+  }
+  for (const option of frameRateSelect.options) {
+    if (option.value !== "auto") option.disabled = !inRange(Number(option.value), capabilities.frameRate);
+  }
+  if ([capabilities.width, capabilities.height, capabilities.frameRate].some(
+    (range) => range?.min !== undefined || range?.max !== undefined,
+  )) {
+    capabilityStatus.textContent = "Options outside reported camera ranges are disabled. Combinations are still checked when applied.";
+  }
+}
+
+function videoConstraints() {
+  if (!resolutionSelect.value || !frameRateSelect.value) throw new Error("Select a resolution and frame rate.");
+  const automatic = resolutionSelect.value === "auto";
+  const [width, height] = (automatic ? "1920x1080" : resolutionSelect.value).split("x").map(Number);
+  const constraint = automatic ? "ideal" : "exact";
+  const video = {
+    facingMode: { ideal: "environment" },
+    width: { [constraint]: width },
+    height: { [constraint]: height },
+  };
+  if (frameRateSelect.value !== "auto") video.frameRate = { exact: Number(frameRateSelect.value) };
+  return video;
+}
+
+function saveSettings() {
+  for (const select of [resolutionSelect, frameRateSelect]) {
+    localStorage.setItem(`linkhub-camera-${select.id}`, select.value);
+  }
+}
+
+async function applySettings() {
+  if (!mediaStream || configuringCamera || disconnecting || recorder) return;
+  configuringCamera = true;
+  renderState();
+  try {
+    await mediaStream.getVideoTracks()[0].applyConstraints(videoConstraints());
+    saveSettings();
+    filterCaptureOptions();
+    show("Camera settings applied.");
+  } catch (error) {
+    show(`Camera settings unavailable: ${errorDetail(error)}. Choose another resolution or frame rate; the current capture is unchanged.`, true);
+  } finally {
+    configuringCamera = false;
+    renderState();
+  }
+}
+
+async function enableCamera() {
+  if (configuringCamera || disconnecting || mediaStream) return;
+  enableButton.disabled = true;
+  configuringCamera = true;
+  renderState();
+  try {
+    const video = videoConstraints();
     try {
       mediaStream = await navigator.mediaDevices.getUserMedia({ video, audio: true });
     } catch {
@@ -255,9 +419,14 @@ async function enableCamera() {
     }
   } catch (error) {
     enableButton.disabled = false;
-    show(`Camera unavailable: ${error.message}`, true);
+    show(`Camera unavailable: ${errorDetail(error)}. Check camera permissions or select Auto to discover supported ranges.`, true);
     return;
+  } finally {
+    configuringCamera = false;
+    renderState();
   }
+  saveSettings();
+  filterCaptureOptions();
   for (const track of mediaStream.getTracks()) track.addEventListener("ended", cameraLost);
   preview.srcObject = mediaStream;
   enableButton.hidden = true;
@@ -278,6 +447,7 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 enableButton.addEventListener("click", () => void enableCamera());
+applySettingsButton.addEventListener("click", () => void applySettings());
 disconnectButton.addEventListener("click", () => void disconnect());
 document.getElementById("reconnect").addEventListener("click", () => {
   sessionStorage.removeItem(DISCONNECTED_KEY);

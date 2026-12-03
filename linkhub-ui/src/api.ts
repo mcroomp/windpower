@@ -164,6 +164,10 @@ export class LinkHubApi {
     return this.request("GET", "/v1/camera", undefined, AbortSignal.timeout(3_000));
   }
 
+  cameraPreview(stream: string): Promise<{ image: string | null }> {
+    return this.request("GET", `/v1/camera/${encodeURIComponent(stream)}/preview`, undefined, AbortSignal.timeout(3_000));
+  }
+
   csvSamples(after: string, source: string, limit = 1_000, signal?: AbortSignal): Promise<DiagnosticBatch> {
     const query = new URLSearchParams({ after, source, event: "csv.sample", limit: String(limit), last_ms: "301000" });
     const timeout = AbortSignal.timeout(3_000);

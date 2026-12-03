@@ -147,6 +147,16 @@ TypeScript check:
 .\run_linkhub_ui.cmd --build auto
 ```
 
+Add `--ip` to use the local IP instead of the `.local` computer name in
+displayed URLs and the camera QR code:
+
+```powershell
+.\run_linkhub_ui.cmd --ip auto
+```
+
+See [phone HTTPS identity](../design/linkhub.md#phone-video) for address
+selection and certificate behavior.
+
 `setup.cmd` owns tool installation, uv-managed Python, dependencies, and both
 builds; see the [root setup instructions](../README.md#running-tests).
 The launcher also runs setup automatically when either build artifact is
@@ -165,7 +175,8 @@ With compatible artifacts present, a normal launch needs no Python or uv.
 - listens on `0.0.0.0` (all network interfaces) for HTTP and HTTPS. From another
   device, use `http://<computername>.local:8999` or
   `https://<computername>.local:9443`, not `0.0.0.0`. The HTTPS certificate and
-  camera QR code use that `.local` hostname; the client network must resolve it.
+  camera QR code use that `.local` hostname by default; `--ip` uses the selected
+  local IP instead when hostname resolution is unavailable.
   Windows Firewall must allow the selected ports on the trusted network.
   See [phone HTTPS identity](../design/linkhub.md#phone-video);
 - serves `linkhub-ui\dist` through LinkHub's `--static-dir`;
@@ -290,7 +301,12 @@ file format.
 
 To record video, click **📷 Cameras** (it shows how many phones are connected)
 and scan the QR code with each phone. Accept the self-signed certificate
-warning and tap **Enable camera** once, then leave the page open. From then
+warning and tap **Enable camera** once, then leave the page open. Choose the
+resolution and frame rate on the phone; use **Apply camera settings** to change
+them between recordings. See [phone video](../design/linkhub.md#phone-video)
+for capture settings and device support. The camera list shows each phone's
+actual resolution and frame rate; click a camera to open a periodically
+refreshed image preview, even outside an experiment. From then
 on, every phone records each experiment automatically into its own video file
 in the experiment directory, starting on **Start** and finishing on **Stop**.
 Tap **Disconnect** on the phone to finish any recording and remove it.

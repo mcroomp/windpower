@@ -113,6 +113,7 @@ export interface CameraPhone {
   label: string;
   /** Experiment the phone reports it is recording, if any. */
   recording: string | null;
+  capture: { width: number | null; height: number | null; frame_rate: number | null } | null;
   last_seen_ns: number;
 }
 

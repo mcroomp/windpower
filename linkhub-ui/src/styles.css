@@ -375,6 +375,33 @@ h2 {
   font: 12px ui-monospace, "Cascadia Code", monospace;
 }
 
+.camera-phone {
+  padding: 6px 0;
+  border: 0;
+  color: #7fb3ff;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+#camera-preview {
+  margin: 12px 0;
+}
+
+#camera-preview[hidden],
+#camera-preview-image[hidden] {
+  display: none;
+}
+
+#camera-preview-image {
+  display: block;
+  width: 100%;
+  max-height: 45vh;
+  object-fit: contain;
+  background: #000;
+}
+
 .motor-experiment-hint {
   margin: 6px 0;
   color: #f0c36b;
