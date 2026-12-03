@@ -21,6 +21,7 @@ export class WobblePanel {
   private readonly modeCanvas: HTMLCanvasElement;
   private readonly modeDetails: HTMLElement;
   private readonly status: HTMLElement;
+  private readonly summary: HTMLElement;
   private readonly maxFrequency: HTMLSelectElement;
   private readonly maxAmplitude: HTMLSelectElement;
   private readonly observer: ResizeObserver;
@@ -30,6 +31,9 @@ export class WobblePanel {
 
   constructor(private readonly root: HTMLElement, private readonly model: WobbleModel) {
     root.replaceChildren();
+    this.summary = document.createElement("output");
+    this.summary.setAttribute("data-panel-summary", "");
+    this.summary.textContent = "Collecting attitude samples";
     const head = document.createElement("div");
     head.className = "wobble-head";
     this.status = document.createElement("div");
@@ -91,7 +95,7 @@ export class WobblePanel {
     note.className = "wobble-note";
     note.textContent = `Body-rate spectra use the latest ${WOBBLE_WINDOW_S} s of Pixhawk attitude telemetry. `
       + "All axes share the selected absolute amplitude scale; clipped peaks are marked at the top edge.";
-    root.append(head, charts, note);
+    root.append(this.summary, head, charts, note);
     this.maxFrequency.addEventListener("change", () => this.draw());
     this.maxAmplitude.addEventListener("change", () => this.draw());
     this.observer = new ResizeObserver(() => this.draw());
@@ -150,6 +154,12 @@ export class WobblePanel {
       : "Collecting samples…";
     const maxHz = Number(this.maxFrequency.value);
     const maxAmplitude = Number(this.maxAmplitude.value);
+    const mode = analyzeDominantMode(spectra, maxHz);
+    this.summary.textContent = stale ? "No recent attitude telemetry"
+      : state === "rebuilding" ? "Rebuilding after telemetry gap"
+      : mode ? `${mode.frequencyHz.toFixed(2)} Hz | ${mode.amplitude.toFixed(3)} rad/s | ${first?.coverage ? (first.coverage * 100).toFixed(0) : "0"}% coverage`
+      : first ? `No dominant wobble | ${(first.coverage * 100).toFixed(0)}% coverage`
+      : "Collecting attitude samples";
     for (const axis of AXES) {
       const spectrum = spectra[axis];
       this.drawSpectrum(
@@ -173,12 +183,12 @@ export class WobblePanel {
         components.append(row);
       }
     }
-    const mode = analyzeDominantMode(spectra, maxHz);
     this.drawMode(mode);
   }
 
   private drawMode(mode: DominantWobbleMode | null): void {
     const canvas = this.modeCanvas;
+    if (canvas.clientWidth === 0 || canvas.clientHeight === 0) return;
     const width = Math.max(1, canvas.clientWidth);
     const height = Math.max(1, canvas.clientHeight);
     const dpr = window.devicePixelRatio || 1;
@@ -257,6 +267,7 @@ export class WobblePanel {
     maxHz: number,
     maxAmplitude: number,
   ): void {
+    if (canvas.clientWidth === 0 || canvas.clientHeight === 0) return;
     const width = Math.max(1, canvas.clientWidth);
     const height = Math.max(1, canvas.clientHeight);
     const dpr = window.devicePixelRatio || 1;

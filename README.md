@@ -5,6 +5,11 @@ This repository contains the flight scripts, production ground-control policy,
 LinkHub transport gateway and browser UI, physics simulation, calibration tooling,
 and documentation for the RAWES hardware and control system.
 
+## [Try the live browser demo](https://mcroomp.github.io/windpower/)
+
+**Run a simulated experiment entirely in your browser** - no installation or
+hardware required. The demo uses synthetic telemetry and saves no experiment data.
+
 ---
 
 ## What Is This System?

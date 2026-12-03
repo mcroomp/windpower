@@ -41,6 +41,7 @@ const EXPERIMENT: ExperimentInfo = {
 
 function setup(initial: CsvStatus = empty, canvasWidth = 800) {
   const state = new Element();
+  const summary = new Element();
   const rows = new Element();
   const timing = new Element();
   const zero = new Element();
@@ -56,6 +57,7 @@ function setup(initial: CsvStatus = empty, canvasWidth = 800) {
   const canvas = Object.assign(new Element(), { clientWidth: canvasWidth, getContext: () => context });
   const elements = new Map([
     ['[data-csv="state"]', state], ['[data-csv="rows"]', rows],
+    ['[data-csv="summary"]', summary],
     ...CSV_INPUTS.map((input): [string, Element] => [`[data-csv="chart-${input}"]`, canvas]),
     ['[data-csv="timing"]', timing], ['[data-csv="zero"]', zero],
     ['[data-csv="zero-button"]', zeroButton], ['[data-csv="clear-zero"]', clearZero],
@@ -63,9 +65,8 @@ function setup(initial: CsvStatus = empty, canvasWidth = 800) {
   const root = Object.assign(new Element(), {
     querySelector: (selector: string) => elements.get(selector),
   });
-  const button = new Element();
   vi.stubGlobal("document", {
-    createElement: (tag: string) => tag === "section" ? root : tag === "button" ? button : new Element(),
+    createElement: (tag: string) => tag === "section" ? root : new Element(),
   });
   vi.stubGlobal("window", { devicePixelRatio: 2 });
   vi.stubGlobal("ResizeObserver", class {
@@ -83,9 +84,9 @@ function setup(initial: CsvStatus = empty, canvasWidth = 800) {
   };
   const onError = vi.fn();
   const panel = new CsvPanel(
-    document.createElement("button"), document.createElement("section"), api, onError,
+    document.createElement("section"), api, onError,
   );
-  return { panel, api, onError, root, button, state, rows, timing, zero, zeroButton, clearZero, context };
+  return { panel, api, onError, root, state, summary, rows, timing, zero, zeroButton, clearZero, context };
 }
 
 beforeEach(() => {
@@ -277,16 +278,15 @@ describe("CSV pane", () => {
     panel.dispose();
   });
 
-  it("appears on received data and combines alternating rows into three latest input values", async () => {
-    const { panel, root, button, rows, state, api } = setup();
+  it("keeps its summary visible without a feed and combines alternating rows into current input values", async () => {
+    const { panel, root, summary, rows, state, api } = setup();
     await vi.advanceTimersByTimeAsync(0);
-    expect(button.hidden).toBe(true);
-    expect(root.hidden).toBe(true);
+    expect(root.hidden).toBe(false);
+    expect(summary.textContent).toBe("Waiting for CSV samples");
     api.csvStatus.mockResolvedValue(populated);
     await vi.advanceTimersByTimeAsync(1000);
-    expect(button.hidden).toBe(false);
     expect(root.hidden).toBe(false);
-    expect(button.attributes.get("aria-pressed")).toBe("true");
+    expect(summary.textContent).toBe("A1 -12.5 / A2 -20 / B1 30 | 10 rows");
     const table = rows.children[0]!;
     expect(table.children[0]!.children[0]!.children.map((cell) => cell.textContent))
       .toEqual(["Field", "Latest value"]);
@@ -295,10 +295,6 @@ describe("CSV pane", () => {
     expect(table.children[1]!.children[0]!.children[1]!.innerHTML).toBe("");
     expect(state.textContent).toContain("Rows received: 10");
     expect(state.textContent).toContain("last received");
-    button.dispatchEvent(new Event("click"));
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(root.hidden).toBe(true);
-    expect(button.attributes.get("aria-pressed")).toBe("false");
     panel.dispose();
   });
 
@@ -318,12 +314,13 @@ describe("CSV pane", () => {
   });
 
   it("retains old rows with an explicit error on fetch failure and recovers", async () => {
-    const { panel, rows, state, api, onError } = setup(populated);
+    const { panel, rows, state, summary, api, onError } = setup(populated);
     await vi.advanceTimersByTimeAsync(0);
     const table = rows.children[0];
     api.csvStatus.mockRejectedValue(new Error("network down"));
     await vi.advanceTimersByTimeAsync(2000);
     expect(state.textContent).toBe("CSV data unavailable: network down");
+    expect(summary.textContent).toBe("CSV data unavailable: network down");
     expect(rows.children[0]).toBe(table);
     expect(onError).toHaveBeenCalledTimes(1);
     api.csvStatus.mockResolvedValue(populated);
@@ -337,7 +334,7 @@ describe("CSV pane", () => {
   });
 
   it("serializes polling and ignores a pending result after disposal", async () => {
-    const { panel, api, root, button } = setup();
+    const { panel, api, summary } = setup();
     await vi.advanceTimersByTimeAsync(0);
     let finish!: (value: CsvStatus) => void;
     api.csvStatus.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
@@ -349,8 +346,7 @@ describe("CSV pane", () => {
     finish(populated);
     await vi.advanceTimersByTimeAsync(5000);
     expect(api.csvStatus).toHaveBeenCalledTimes(2);
-    expect(root.hidden).toBe(true);
-    expect(button.hidden).toBe(true);
+    expect(summary.textContent).toBe("Waiting for CSV samples");
   });
 
   it("consumes every journal page including empty advancing pages and redraws live before later pages finish", async () => {

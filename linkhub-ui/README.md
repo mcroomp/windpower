@@ -7,22 +7,33 @@ JavaScript numbers represent all supported Int32 values exactly. Classic
 MAVLink encoding limits still apply at the vehicle boundary; see
 [Parameter values](../design/linkhub.md#parameter-values).
 
+## Compact and expanded panels
+
+Motor, Swash, Yaw, Wobble, and CSVs always have a one-line summary below the
+scene. Click a panel's name to expand its details; several panels can be
+expanded together. Collapsing details does not stop acquisition, clear history,
+or relinquish control. The motor's speed slider and **Start**/**Stop** controls
+and Swash's **Stop / safe-off** remain in their summary rows.
+Compact cyclic, collective, and target-error indicators sit above the terminal,
+outside the 3D viewport, and continue updating from live telemetry.
+The scene's text overlay keeps only arming/mode, attitude, and motor/rotor RPM;
+swash, servo, and yaw-control details remain in their dedicated panels.
+
 ## CSVs pane
 
-When LinkHub receives CSV rows, the **CSVs** button appears and its pane opens.
-It shows the latest raw **A1, A2, B1** values from the current file's recent
+The **CSVs** summary shows the latest raw **A1, A2, B1** values from the current file's recent
 readings (B2 has no gauge connected, so its rows are ignored by the pane but
-still journaled), its filename and host
-receive time, and a live count of newly accepted CSV rows since LinkHub started.
+still journaled) and a live count of newly accepted CSV rows since LinkHub started.
+Expand it for graphs, its filename, host receive time, and detailed readings.
 During an experiment, or after **Zero gauges**, the table also shows each input's zeroed ADC counts.
 Headers, duplicate retries, and rejected rows do not increase the count; it
 continues across CSV files and resets on service restart. Other mapped CSV fields
-are not displayed. Use the button to
-collapse/reopen it. The values and count refresh once per second.
+are not displayed. The values and count refresh once per second, including
+while compact. With no feed the summary explicitly reports its waiting/unavailable state.
 Polling is independent of MAVLink,
 so no vehicle heartbeat is needed. Old values retain their receive time; network
 errors are displayed explicitly, not presented as fresh readings.
-The offline demo has no CSV feed and does not fabricate samples.
+The offline demo has no CSV feed; synthetic gauges are not implemented.
 
 Each input has its own graph, with ADC counts in a distinct color and a matching
 dashed **trailing 1-second arithmetic mean**. Each y-axis uses symmetric limits
@@ -103,10 +114,11 @@ buttons change `ATC_RAT_YAW_P` and `ATC_RAT_YAW_I` by 0.01 and
 `ATC_RAT_YAW_D` by 0.001, with a floor of zero. Changes apply immediately
 to the vehicle through LinkHub; they do not arm or change modes. Each click
 reads the current vehicle value before writing and verifies the returned value.
-Controls are disabled during requests. Gains load when the pane opens;
+Controls are disabled during requests. Gains load at UI startup and reconnect;
 **Refresh gains** reloads them after external edits or an error. Errors are
 shown in the panel and terminal, and unconfirmed values are cleared.
-The offline demo rejects gain writes as read-only.
+The interactive demo applies gain writes to its synthetic yaw model; recorded
+replay rejects gain writes as read-only.
 
 PID, RPM and ESC curves use each frame's LinkHub receipt timestamp, independently
 of browser polling batches. Receipt times are not redistributed onto a fitted
@@ -117,13 +129,11 @@ transport buffering and latency still limit cross-stream timing precision.
 ### Standalone offline demo / GitHub Pages
 
 The demo is the **full normal UI**, with the same HTML, styling, scene, terminal,
-telemetry store, passive controller, and diagnostic panels. The demo Vite build
-replaces only the `runtime-api` factory. `LinkHubApi` uses an injected in-memory
-`DemoBackend` fetch transport instead of network HTTP. The normal build retains
-the real HTTP transport; neither build monkey-patches global `fetch`.
-The data source is the checked-in
-[pumping-cycle.json](src/demo/pumping-cycle.json) replay fixture. The local
-journal uses LinkHub's message-specific snapshot keys when collapsing state.
+telemetry store, passive controller, experiment controller, and diagnostic panels.
+The demo Vite build replaces only the `runtime-api` factory. `LinkHubApi` uses
+an injected in-memory transport instead of network HTTP. The normal build retains
+the real HTTP transport and does not import the simulator; neither build
+monkey-patches global `fetch`.
 
 ```powershell
 npm --prefix linkhub-ui run dev:demo
@@ -136,6 +146,69 @@ not supported by browser module security. Relative asset URLs support both
 the GitHub project-site subdirectory and other static hosts. Once loaded, the
 demo needs no network connection; it does not install a service worker for
 offline reloads.
+
+#### Interactive experiment (default)
+
+The default demo is a synthetic bench experiment, not automatic flight playback:
+
+1. Click **Start Experiment**, enter a name, and start. Allow the simulated
+   snapshot check to complete (about one second; the UI polls every two seconds).
+2. Enter `run passive` in the terminal. The normal controller arms, waits for
+   simulated heli runup, enters GUIDED_NOGPS, and verifies three seconds of
+   quiet attitude before enabling passive controls.
+3. Keep the terminal input focused for keyboard controls: arrow keys for
+   roll/pitch, `,`/`.` for yaw, `-`/`=` for thrust, and Space to recapture.
+   Open **Yaw** and **Wobble** for synthetic live diagnostics.
+4. The simulated motor connects automatically, stopped. To spin the rotor,
+   set its speed and click **Start**. The drive is independent of vehicle arming:
+   this is a fake external bench motor, not a rotor flight motor.
+5. Add segment labels with `experiment mark LABEL`. Click **Stop** to ramp the
+   motor down, wait for rotor spin-down, apply safe-off, and finish.
+
+All experiment state and the bounded telemetry journal exist only in browser
+memory. Nothing is saved or downloaded; refreshing resets everything.
+Parameter writes and modes are local to the demo. Disarmed **Swash** setup also
+uses the normal controls. Motor commands have the same two-second renewable
+lease and five-second full-scale ramp as the real panel. Rotor inertia, attitude
+lag, speed-dependent vibration, swash outputs, and a simple yaw PID produce
+related telemetry instead of independent random curves. PID gain edits affect
+the synthetic response. Unsupported commands, inputs, and endpoints fail
+explicitly rather than pretending to perform calibration or reboot.
+
+The implementation stays inside [src/demo/](src/demo/):
+[simulator.ts](src/demo/simulator.ts) owns the fake plant,
+[simulated-backend.ts](src/demo/simulated-backend.ts) owns HTTP-shaped state and
+experiment/motor endpoints, and [journal.ts](src/demo/journal.ts) shares finite
+cursor reads with recorded replay. Only
+[demo-runtime-api.ts](src/demo-runtime-api.ts) selects the backend. Production
+controllers contain no simulated vehicle behavior or relaxed readiness gates.
+The shared experiment result accepts a null artifact path for a backend that
+finishes without saving, so the terminal does not claim a file was created or
+poll for nonexistent onboard downloads.
+
+The checked-in recording supplies initial parameter values, with explicit
+safe-off and short simulated runup overrides. Hardware journal samples informed
+the message shapes and approximate bench RPM/rate ranges; this is **not**
+measured telemetry, a calibrated digital twin, ArduPilot/Lua execution, or
+flight-physics validation. Profiles cap local delivery at the model's 100 Hz
+sample rate. Throughput is an estimate at 64 bytes per frame, not real link
+bandwidth. Suspended-tab catch-up and journal memory are bounded. Cameras,
+NTP, physical links, gauge CSVs, onboard logs, and experiment files are not
+implemented; clock/snapshot checks are clearly simulated and no phones are
+connected.
+
+Integration tests run the production `LinkHubApi`, `TelemetryStore`,
+`PassiveController`, and `ExperimentController` through a complete experiment
+with global network access forbidden, including readiness gates, control
+response, motor shutdown, and storage-free completion.
+
+#### Recorded SITL replay (`?replay`)
+
+Append `?replay` to the demo URL to select the original read-only replay instead.
+Its data source is the checked-in
+[pumping-cycle.json](src/demo/pumping-cycle.json) fixture, served by
+[DemoBackend](src/demo-backend.ts). The local journal uses LinkHub's
+message-specific snapshot keys when collapsing state.
 
 The fixture owns source metadata, timing, phases, channel availability, and
 parameter values. The UI shows available channels without synthesizing absent
@@ -248,7 +321,7 @@ With compatible artifacts present, a normal launch needs no Python or uv.
   See [phone HTTPS identity](../design/linkhub.md#phone-video);
 - serves `linkhub-ui\dist` through LinkHub's `--static-dir`;
 - enables the optional external motor backend with `--motor-name-prefix BLDC`,
-  initially disconnected;
+  automatically connecting a single match with the motor off;
 - adds `--no-cache` so a browser refresh picks up a new build immediately.
 
 For trusted LAN access, opt in to a persistent Windows Firewall rule:
@@ -272,34 +345,38 @@ in an administrator PowerShell.
 
 ## Bluetooth motor panel
 
-Click **Motor**, then **Scan**, select the intended device by name and ID, and
-click **Connect**. Scanning uses the **LinkHub server's Bluetooth adapter**,
-not Web Bluetooth on the browser machine. Devices must advertise a name
-starting with the server's configured prefix and expose Nordic UART.
-Scanning takes the configured scan timeout (10 s by default).
+LinkHub automatically discovers and connects the motor using the **server's
+Bluetooth adapter**, not Web Bluetooth on the browser machine. No scan,
+selection, or connect controls are needed. Devices must advertise a name starting
+with the configured prefix and expose Nordic UART. Only one match is accepted;
+ambiguity is reported rather than choosing a device. Discovery uses the configured
+scan timeout (10 s by default), with retries after errors or Bluetooth loss.
 For a manually launched LinkHub, pass `--motor-name-prefix BLDC` to enable it.
-No adapter or device is needed until scanning/connecting.
+An absent adapter or motor does not prevent the rest of LinkHub from starting.
 
-Connecting leaves the motor off. Set the **Speed** slider and click **Turn on**.
+Connecting leaves the motor off. Set the **Speed** slider and click **Start**.
 The slider commands speed percentage, not closed-loop RPM. While running,
-changes update the command; zero speed and **Turn off / stop** stop it.
+changes update the command; zero speed and **Stop** stop it.
 The motor is forward-only. Status displays the applied and target percentages.
 All changes use the server-owned smooth profile; see the
 [profile limits and hardware limitations](../design/linkhub.md#bluetooth-bench-motor).
 The panel can remain open alongside the flight diagnostic/calibration panels.
 
-Only an explicit **Turn on** starts browser lease renewal. Closing this panel,
-hiding the tab, Escape, or a failed request stops renewal and attempts safe-stop.
+Only an explicit **Start** starts browser lease renewal. Collapsing details
+keeps renewal active and leaves the slider and **Stop** visible.
+Hiding the tab, leaving the page, Escape, or a failed request stops renewal and attempts safe-stop.
 After a browser crash/network loss the server's 2 s command lease expires;
 the supervisor starts controlled ramp-down on its next profile tick. Stops are
 not immediate; the request waits for the server-owned ramp to finish. There is no
-automatic restart after expiry, reconnect, or reopening the panel.
+automatic restart after expiry or reconnect.
 Another client's running motor is displayed but never adopted for renewal.
 Bluetooth loss revokes renewal and disables speed/start/stop controls. The panel
-shows the motor state as unconfirmed, not off, and keeps Scan and Connect
-available even if the last command was running or stopping. Reconnect explicitly,
-then click Turn on to restart; reconnecting alone never resumes the motor.
-The offline demo shows the backend as unavailable and never accesses Bluetooth.
+shows the motor state as unconfirmed, not off, while LinkHub retries automatically.
+After reconnection, click **Start** to restart; reconnecting alone never resumes
+the motor. Control-session IDs prevent delayed pre-stop or pre-reconnect lease
+requests from restarting it.
+The interactive demo simulates this backend without accessing Bluetooth;
+recorded replay leaves it unavailable.
 Keep clear of the mechanism; a transport-level stop is not physical stop feedback.
 See [LinkHub motor semantics](../design/linkhub.md#bluetooth-bench-motor).
 
@@ -309,7 +386,7 @@ Arming and the bench motor are locked until an experiment is running. Click
 **▶ Start Experiment** in the terminal header and enter a name and what is
 being tested. Starting creates the experiment's directory and saves those
 details in `experiment.txt` there. While locked, the terminal refuses `arm`, `run passive`, and raw
-`ARM_DISARM` arm requests, and the motor panel's **Turn on** is disabled.
+`ARM_DISARM` arm requests, and the motor panel's **Start** is disabled.
 `stop`, `disarm`, `run collective`, and calibration commands stay available.
 
 Start closes the dialog and shows **Stop** with the elapsed time as soon as
@@ -391,7 +468,7 @@ enabled; `run_linkhub_ui.cmd` does this on port 9443. See
 | --- | --- | --- |
 | `npm run build` | `tsc --noEmit && vite build` | Type-checks, then writes static assets to `dist\`. |
 | `npm run build:demo` | TypeScript check + standalone Vite build | Writes the offline demo to `dist-demo\`. |
-| `npm run dev:demo` | Demo Vite dev server | Runs the full UI against the recorded SITL replay. |
+| `npm run dev:demo` | Demo Vite dev server | Runs the interactive browser simulator; append `?replay` for recorded SITL playback. |
 | `npm run cli -- <command>` | esbuild runner + Node | Bundles the CLI quickly under `tmp\linkhub-cli\`, then runs it against LinkHub; defaults to `http://127.0.0.1:8999`. |
 | `npm run cli:debug -- <command>` | Node inspector + esbuild runner | Runs the same CLI paused on startup for a VS Code/Chrome debugger. |
 | `npm run dev` | `vite --host 127.0.0.1` | Frontend-only Vite dev server bound to loopback. The command does not set a port, so Vite chooses its default port. |
@@ -566,9 +643,9 @@ result (Esc, Ctrl-C in the CLI, or `compass cancel` aborts):
 
 ### Swash calibration panel
 
-Click **Swash** beside **Yaw** and **Wobble** for collective/cyclic calibration.
-Opening the drawer only reads limits and live S1/S2/S3/S9 PWM telemetry; it does
-not enable movement. Confirm secured hardware, then **Enable movement**.
+Expand **Swash** for collective/cyclic calibration. Its summary always shows
+live S1/S2/S3 PWM telemetry. Startup reads limits and telemetry but does not enable
+movement. Confirm secured hardware, then **Enable movement**.
 
 - Drag the cyclic pad or choose a cardinal-limit or center button.
 - Use the collective slider from 0 to 100% of configured collective travel.
@@ -597,7 +674,8 @@ not enable movement. Confirm secured hardware, then **Enable movement**.
   commanded-position graphic, roll/pitch/collective values, and servo PWM.
   **Stop / close** or Escape
   closes the modal and applies safe-off. **Stop / safe-off** exits setup;
-  closing or switching drawers also stops movement started by the panel.
+  collapsing details does not stop movement. The summary keeps **Stop / safe-off**
+  available; page disposal also stops movement started by the panel.
 
 This uses the existing collective mode 6, extended to accept fresh cyclic
 commands. Deploy the updated Lua before use; a browser rebuild alone does not
@@ -783,8 +861,8 @@ gaps; disconnects and generation changes clear reconstructed state.
 
 ## Yaw panel
 
-The **Yaw** button beside the telemetry selector opens a drawer under the 3D
-scene for diagnosing the anti-rotation loop. It needs the Wi-Fi telemetry
+The **Yaw** summary shows live yaw rate, heading-error RMS, and RPM. Expand it
+for anti-rotation diagnostics. It needs the Wi-Fi telemetry
 profile for full detail; over a slow link it still draws whatever arrives.
 
 Four charts share one time axis (10, 30 or 60 s). Dashed lines are setpoints,
@@ -812,7 +890,7 @@ Details that matter when reading it:
   while disarmed. The dotted red lines mark the 0 and 1 limits and red ticks
   mark armed samples at a limit.
 - **The observer line** is `YFF_U - YFF_GZ / YFF_A`, the throttle the Lua trim
-  observer is converging to, using `RAWES_YAW_SLP` (read when the panel opens;
+  observer is converging to, using `RAWES_YAW_SLP` (read at startup and reconnect;
   `0` selects the script fallback slope 0.504 RPM/us).
 - **Time alignment.** `ATTITUDE_*`, `SERVO_OUTPUT_RAW` and the Lua array carry
   the vehicle clock and are mapped to the PC clock by the smallest observed
@@ -833,16 +911,16 @@ Details that matter when reading it:
 
 The panel has its own journal reader (`src\yaw-recorder.ts`) because the
 shared telemetry store reads collapsed frames, which would drop almost every
-sample of a 300 Hz stream. It starts at the live end of the journal when the
-panel opens and stops when it closes. The data model and maths
+sample of a 300 Hz stream. It starts at the live end of the journal at UI startup
+and continues while compact, retaining history when details expand. The data model and maths
 (`src\yaw-model.ts`, `src\yaw-math.ts`) are DOM-free and unit tested; drawing is
 in `src\yaw-panel.ts`.
 
 ## Wobble panel
 
-The **Wobble** button beside the telemetry selector opens a live Pixhawk
-body-rate frequency analyzer. Like the yaw panel, its uncollapsed journal reader
-only runs while the drawer is open. Opening either drawer closes the other.
+The **Wobble** summary shows dominant frequency, amplitude, and coverage.
+Expand it for the live Pixhawk body-rate frequency analyzer. Like the yaw panel,
+its uncollapsed journal reader runs continuously, independently of expansion.
 
 The panel uses `ATTITUDE_QUATERNION.rollspeed`, `pitchspeed`, and `yawspeed` from
 the Wi-Fi profile's 300 Hz stream. For each axis it resamples the latest
@@ -869,8 +947,8 @@ valid analysis and the status says "Rebuilding after telemetry gap - showing las
 valid spectrum". They resume live analysis once enough samples are available.
 If attitude telemetry stops for more than two seconds, the status instead says
 "No recent attitude telemetry" and identifies any displayed spectrum as held.
-Closing and reopening the panel, or a vehicle/journal generation reset, clears
-the held analysis.
+A vehicle/journal generation reset clears the held analysis; collapsing details
+does not.
 
 The fourth **Dominant mode** plot combines the complex FFT values from all three
 body-rate axes at the strongest shared frequency. It draws the principal body

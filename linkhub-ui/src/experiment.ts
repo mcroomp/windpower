@@ -350,12 +350,16 @@ export class ExperimentController {
       await this.disarm();
       this.setStage("saving");
       const saved = await this.api.stopExperiment();
-      this.pendingLogs.set(saved.experiment.id, { name: saved.experiment.name, cursor: saved.end_cursor });
       this.setState(null, "idle");
-      this.write(
-        `Experiment saved: ${saved.record_count} records -> ${saved.path}. `
-        + "Checking for new onboard logs (.BIN). Phone recordings finish uploading to the same directory.",
-      );
+      if (saved.path === null) {
+        this.write(`Experiment finished: ${saved.record_count} records. No experiment data saved.`);
+      } else {
+        this.pendingLogs.set(saved.experiment.id, { name: saved.experiment.name, cursor: saved.end_cursor });
+        this.write(
+          `Experiment saved: ${saved.record_count} records -> ${saved.path}. `
+          + "Checking for new onboard logs (.BIN). Phone recordings finish uploading to the same directory.",
+        );
+      }
       return saved;
     } catch (error) {
       const active = this.current && await this.api.experiment().catch(() => this.current);

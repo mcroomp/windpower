@@ -216,6 +216,7 @@ export class YawPanel {
   private readonly pauseButton: HTMLButtonElement;
   private readonly windowSelect: HTMLSelectElement;
   private readonly metricsEl: HTMLElement;
+  private readonly summary: HTMLElement;
   private readonly observer: ResizeObserver;
   private readonly gainStatus: HTMLElement;
   private readonly gainRefresh: HTMLButtonElement;
@@ -246,6 +247,9 @@ export class YawPanel {
   ) {
     this.root = container;
     container.replaceChildren();
+    this.summary = document.createElement("output");
+    this.summary.setAttribute("data-panel-summary", "");
+    this.summary.textContent = "Waiting for yaw telemetry";
     const head = document.createElement("div");
     head.className = "yaw-head";
     this.metricsEl = document.createElement("div");
@@ -331,7 +335,7 @@ export class YawPanel {
     this.gainStatus.textContent = "Changes apply immediately.";
     gains.append(this.gainRefresh, this.gainStatus);
     body.append(gains, this.wrap);
-    container.append(head, body, note);
+    container.append(this.summary, head, body, note);
     this.renderGains();
 
     this.canvas.addEventListener("mousemove", (event) => this.onMove(event));
@@ -417,7 +421,7 @@ export class YawPanel {
     }
   }
 
-  private refreshGains(): Promise<void> {
+  refreshGains(): Promise<void> {
     return this.gainOperation(async () => {
       this.gains.clear();
       const parameters = await this.api.getParameters(PID_GAINS.map((gain) => gain.name));
@@ -527,6 +531,10 @@ export class YawPanel {
     const state = stale
       ? "no recent data"
       : `${metrics.armed ? "ARMED" : "disarmed"} · ${metrics.mode ?? "n/a"}`;
+    this.summary.textContent = stale ? "No recent yaw telemetry"
+      : `Rate ${fixed(lastFinite(this.model.att, "gyro", 2, now), 3)} rad/s`
+        + ` | heading error ${metrics.hdgErrRms === null ? "--" : metrics.hdgErrRms.toFixed(2)} deg RMS`
+        + ` | ${fixed(lastFinite(this.model.rpm, "rpm", 2, now), 0)} RPM`;
     this.metricsEl.innerHTML = [
       `<span class="metric state ${metrics.armed && !stale ? "armed" : ""}">${state}</span>`,
       item("rate err RMS", metrics.rateErrRms === null ? "—" : `${metrics.rateErrRms.toFixed(3)} rad/s`),
@@ -610,6 +618,7 @@ export class YawPanel {
   }
 
   private draw(now: number): void {
+    if (this.wrap.clientWidth === 0 || this.wrap.clientHeight === 0) return;
     const dpr = window.devicePixelRatio || 1;
     const width = Math.max(1, this.wrap.clientWidth);
     const height = Math.max(1, this.wrap.clientHeight);

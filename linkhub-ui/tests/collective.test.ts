@@ -11,7 +11,7 @@ import type { LinkHubStatus, MessageRecord, MotorStatus } from "../src/types";
 
 const controllers: PassiveController[] = [];
 const stoppedMotor: MotorStatus = {
-  available: true, connected: true, device: "test", device_id: "motor-1",
+  available: true, connected: true, device: "test", device_id: "motor-1", control_id: "control-1",
   running: false, speed_percent: 0, target_speed_percent: 0, stopping: false,
   direction: "forward", command_expires_in_ms: null, error: null,
 };

@@ -200,7 +200,7 @@ Defaults come from `linkhub\src\main.rs`.
 | `--baud` | unset | Restrict discovery to one baud rate. |
 | `--discovery-bauds` | `115200,57600,38400,19200,9600` | Baud list scanned when `--baud` is not supplied. |
 | `--discovery-timeout-ms` | `3000` | Heartbeat probe timeout per port/baud candidate. |
-| `--motor-name-prefix` | unset | Enable Bluetooth motor support for devices whose name matches the prefix; starts disconnected. |
+| `--motor-name-prefix` | unset | Automatically discover/connect a single matching Bluetooth motor, always initialized off; retry after link loss. |
 | `--motor-scan-timeout-ms` | `10000` | Bluetooth motor scan timeout. |
 | `--motor-heartbeat-ms` | `500` | Bluetooth motor heartbeat interval. |
 | `--motor-max-command-timeout-ms` | `10000` | Maximum allowed motor command timeout. |
@@ -260,10 +260,7 @@ Routes come from `linkhub\src\http.rs`.
 | `/v1/mavlink/transfers/{id}/content` | `GET` | The verified bytes of a completed transfer. |
 | `/v1/mavlink/status` | `GET` | Live link + vehicle status snapshot. |
 | `/v1/motor` | `GET`, `PUT` | Optional Bluetooth motor status and set-running command. |
-| `/v1/motor/devices` | `GET` | Scan the server's Bluetooth adapter for matching motor names and opaque device IDs; rejected while running. |
-| `/v1/motor/connect` | `POST` | Connect an exact `device_id`, safely stopping any previous connection; leaves the motor off. |
 | `/v1/motor/stop` | `POST` | Optional Bluetooth motor stop command. |
-| `/v1/motor/reconnect` | `POST` | Reconnect the selected motor, or the first matching device if none has been selected; leaves it off. |
 | `/v1/experiment` | `GET` | The active experiment, including `clock_sync`, monotonic `elapsed_ns` and `snapshot` status, or `{"active": null}`. |
 | `/v1/experiment/start` | `POST` | Start an experiment: `{"name": "...", "description": "..."}`. Synchronize LinkHub UTC, then capture parameters, Lua scripts and firmware in the background. Failed synchronization warns and locks browser/CLI arming and motor starts without preventing recording (see [Experiments](../design/linkhub.md#experiments)). Returns 409 `experiment_running` if one is active. |
 | `/v1/experiment/stop` | `POST` | End the active experiment and save its journal window as `mavlog.json` in the experiment directory, then download new onboard logs there in the background. Returns the path and record count; 409 `experiment_not_running` otherwise. |
@@ -275,15 +272,17 @@ Routes come from `linkhub\src\http.rs`.
 | `/camera` | `GET` | Phone camera recording page (open over HTTPS). |
 
 `GET /v1/motor` returns `available: false` when the backend is disabled.
-When enabled, status includes `connected`, `device`, `device_id`, `running`,
+When enabled, status includes `connected`, `device`, `device_id`, `control_id`, `running`,
 `speed_percent` (applied command), `target_speed_percent`, `stopping`, `direction`,
 `command_expires_in_ms`, and `error`. Command percentages are not measured RPM.
-`GET /v1/motor/devices` returns `{"devices": [{"id": "...", "name": "BLDC..."}]}`.
-`POST /v1/motor/connect` takes `{"device_id": "..."}`.
-`PUT /v1/motor` takes `{"device_id": "...", "speed_percent": 10,
+`PUT /v1/motor` takes `{"device_id": "...", "control_id": "...", "speed_percent": 10,
 "direction": "forward", "timeout_ms": 2000}`; speed is `1..100`, direction is
 `forward` only (reverse is rejected), and timeout must be positive and no greater than
-`--motor-max-command-timeout-ms`. Device changes return HTTP 409.
+`--motor-max-command-timeout-ms`. Use the current status's control ID for an
+explicit start, then retain it for that lease's renewals. It changes on connection,
+stop, and expiry; stale control IDs and device changes return HTTP 409.
+Automatic connection never starts the motor, and ambiguous discovery is rejected;
+see [discovery and safety semantics](../design/linkhub.md#bluetooth-bench-motor).
 Use `POST /v1/motor/stop` to turn off, not a zero-speed running command.
 All targets and stop paths use the Rust-owned smooth profile, with a 5 s
 settled full-scale transition. Stop waits for ramp-down; cancelling the request

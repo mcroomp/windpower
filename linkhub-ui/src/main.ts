@@ -1,7 +1,6 @@
 import "./styles.css";
 import { createLinkHubApi, sceneOptions } from "./runtime-api";
 import { eulerFromAttitudeQuaternion } from "./attitude";
-import { diagValue, DIAG_ARRAY_NAME, isDiagRecord } from "./diag-array";
 import {
   formatKbps,
   formatLinkHeader,
@@ -16,7 +15,7 @@ import { formatCopterMode } from "./modes";
 import { isArmed } from "./mav";
 import { PassiveController, type PassivePhase } from "./passive";
 import { VehicleScene } from "./scene";
-import { decodeH3Swashplate, swashControlPositions } from "./swashplate";
+import { swashControlPositions } from "./swashplate";
 import { TelemetryStore } from "./telemetry";
 import {
   isTelemetryProfile,
@@ -32,6 +31,7 @@ import { WobblePanel } from "./wobble-panel";
 import { WobbleRecorder } from "./wobble-recorder";
 import { SwashPanel } from "./swash-panel";
 import { MotorPanel } from "./motor-panel";
+import { PanelDisclosure } from "./panel-disclosure";
 
 function required<T extends Element>(selector: string): T {
   const element = document.querySelector<T>(selector);
@@ -58,7 +58,6 @@ const collectiveDot = required<HTMLElement>("#collective-dot");
 const targetErrorWidget = required<HTMLElement>("#target-error-widget");
 const targetErrorDot = required<HTMLElement>("#target-error-dot");
 const targetErrorValue = required<HTMLElement>("#target-error-value");
-let swashLimits: { min: number; max: number } | null = null;
 
 for (const profile of TELEMETRY_PROFILE_OPTIONS) {
   telemetryProfile.add(new Option(profile.label, profile.name));
@@ -96,37 +95,21 @@ const experimentButton = new ExperimentButton(
 );
 const scene = new VehicleScene(required<HTMLElement>("#scene"), telemetry, sceneOptions);
 const csvPanel = new CsvPanel(
-  required<HTMLButtonElement>("#csv-toggle"),
   required<HTMLElement>("#csv-panel"),
   api,
   (message) => write(message, "error"),
 );
-window.addEventListener("beforeunload", () => csvPanel.dispose(), { once: true });
 
 function updateOverlay(): void {
   const status = telemetry.status;
   const attitude = eulerFromAttitudeQuaternion(telemetry.get("ATTITUDE_QUATERNION"));
   const servos = telemetry.get("SERVO_OUTPUT_RAW");
-  const diag = telemetry.get("DEBUG_FLOAT_ARRAY", "rx", DIAG_ARRAY_NAME);
-  const yawMotor = diagValue(diag, "YFF_U");
-  const yawTrim = diagValue(diag, "YFF_T");
   const rpm = telemetry.get("RPM");
   const physicsRpm = telemetry.get("NAMED_VALUE_FLOAT", "rx", "SIM_RPM")?.fields.value;
   const degrees = (value: unknown) => (
     typeof value === "number" ? (value * 180 / Math.PI).toFixed(1) : "n/a"
   );
-  const field = (name: string) => String(servos?.fields[name] ?? "n/a");
   const armed = isArmed(status);
-  const motorCommand = !armed
-    ? "inactive"
-    : yawMotor !== undefined
-    ? `${(yawMotor * 100).toFixed(1)}%`
-    : "n/a";
-  const trimText = !armed
-    ? "inactive"
-    : yawTrim !== undefined
-    ? `${(yawTrim * 100).toFixed(1)}%`
-    : "n/a";
   const motorRpm = typeof rpm?.fields.rpm1 === "number" && rpm.fields.rpm1 >= 0
     ? rpm.fields.rpm1
     : null;
@@ -135,19 +118,6 @@ function updateOverlay(): void {
     : motorRpm === null
     ? "RPM unavailable"
     : `motor ${motorRpm.toFixed(0)} RPM  rotor ${(motorRpm / MOTOR_TO_ROTOR_GEAR_RATIO).toFixed(1)} RPM`;
-  const swash = swashLimits
-    ? decodeH3Swashplate(
-      Number(servos?.fields.servo1_raw),
-      Number(servos?.fields.servo2_raw),
-      Number(servos?.fields.servo3_raw),
-      swashLimits.min,
-      swashLimits.max,
-    )
-    : null;
-  const signedPercent = (value: number) => `${value >= 0 ? "+" : ""}${(value * 100).toFixed(1)}%`;
-  const swashText = swash
-    ? `roll ${signedPercent(swash.roll)}  pitch ${signedPercent(swash.pitch)}  collective ${(swash.collective * 100).toFixed(1)}%`
-    : "unavailable";
   const controls = swashControlPositions(
     Number(servos?.fields.servo1_raw),
     Number(servos?.fields.servo2_raw),
@@ -177,9 +147,6 @@ function updateOverlay(): void {
   overlay.textContent = [
     `${armed ? "ARMED" : "disarmed"} · ${formatCopterMode(status?.custom_mode)}`,
     `roll ${degrees(attitude?.roll)}°  pitch ${degrees(attitude?.pitch)}°  yaw ${degrees(attitude?.yaw)}°`,
-    scene.hasCaptureTarget ? "Capture target: yellow arrow" : "No capture target",
-    `swash ${swashText}`,
-    `S1 ${field("servo1_raw")}  S2 ${field("servo2_raw")}  S3 ${field("servo3_raw")}  DShot/S9 ${field("servo9_raw")}  YFF_U ${motorCommand}  YFF_T ${trimText}`,
     rpmText,
   ].join("\n");
 }
@@ -246,7 +213,6 @@ telemetry.onRecord((record) => {
     || record.message === "SERVO_OUTPUT_RAW"
     || record.message === "RPM"
     || (record.message === "NAMED_VALUE_FLOAT" && record.fields.name === "SIM_RPM")
-    || isDiagRecord(record)
   )) {
     scheduleOverlay();
   }
@@ -272,35 +238,30 @@ telemetry.onConnection((connected, error) => {
 });
 telemetry.onWarning((message) => write(message, "error"));
 
-const scenePanel = required<HTMLElement>(".scene-panel");
-const motorToggle = required<HTMLButtonElement>("#motor-toggle");
 const motorPanel = new MotorPanel(required<HTMLElement>("#motor-panel"), api, write, experiment);
-motorToggle.addEventListener("click", () => {
-  const open = !motorPanel.isOpen;
-  scenePanel.classList.toggle("motor-open", open);
-  motorToggle.setAttribute("aria-pressed", String(open));
-  if (open) motorPanel.open();
-  else motorPanel.close();
-});
-const swashToggle = required<HTMLButtonElement>("#swash-toggle");
-const swashPanel = new SwashPanel(required<HTMLElement>("#swash-panel"), passive, telemetry, write, (limits) => {
-  swashLimits = limits;
-  scheduleOverlay();
-}, () => terminal.compassActive);
-const yawToggle = required<HTMLButtonElement>("#yaw-toggle");
+const swashPanel = new SwashPanel(
+  required<HTMLElement>("#swash-panel"), passive, telemetry, write, () => terminal.compassActive,
+);
 const yawModel = new YawModel();
 const yawPanel = new YawPanel(required<HTMLElement>("#yaw-panel"), yawModel, api, write);
 const yawRecorder = new YawRecorder(api, yawModel, (error) => {
   write(`Yaw chart: ${error.message}`, "error");
 });
-const wobbleToggle = required<HTMLButtonElement>("#wobble-toggle");
 const wobbleModel = new WobbleModel();
 const wobblePanel = new WobblePanel(required<HTMLElement>("#wobble-panel"), wobbleModel);
 const wobbleRecorder = new WobbleRecorder(api, wobbleModel, (error) => {
   write(`Wobble analyzer: ${error.message}`, "error");
 });
-telemetry.onGeneration(() => yawModel.reset());
+telemetry.onGeneration(() => {
+  yawModel.reset();
+  void configureYawModel();
+  void yawPanel.refreshGains();
+});
 telemetry.onGeneration(() => wobbleModel.reset());
+const disclosures = ([
+  ["motor-panel", "Motor"], ["swash-panel", "Swash"], ["yaw-panel", "Yaw"],
+  ["wobble-panel", "Wobble"], ["csv-panel", "CSVs"],
+] as const).map(([id, title]) => new PanelDisclosure(required<HTMLElement>(`#${id}`), title));
 
 async function configureYawModel(): Promise<void> {
   try {
@@ -320,64 +281,6 @@ async function configureYawModel(): Promise<void> {
   }
 }
 
-function setYawOpen(open: boolean): void {
-  scenePanel.classList.toggle("yaw-open", open);
-  yawToggle.setAttribute("aria-pressed", String(open));
-  if (open && !yawPanel.isOpen) {
-    yawModel.reset();
-    void configureYawModel();
-    yawRecorder.start();
-    yawPanel.open();
-  } else if (!open && yawPanel.isOpen) {
-    yawRecorder.stop();
-    yawPanel.close();
-  }
-}
-
-function setWobbleOpen(open: boolean): void {
-  scenePanel.classList.toggle("wobble-open", open);
-  wobbleToggle.setAttribute("aria-pressed", String(open));
-  if (open && !wobblePanel.isOpen) {
-    wobbleModel.reset();
-    wobbleRecorder.start();
-    wobblePanel.open();
-  } else if (!open && wobblePanel.isOpen) {
-    wobbleRecorder.stop();
-    wobblePanel.close();
-  }
-}
-
-function setSwashOpen(open: boolean): void {
-  scenePanel.classList.toggle("swash-open", open);
-  swashToggle.setAttribute("aria-pressed", String(open));
-  if (open && !swashPanel.isOpen) swashPanel.open();
-  else if (!open && swashPanel.isOpen) void swashPanel.close();
-}
-
-yawToggle.addEventListener("click", () => {
-  const open = !yawPanel.isOpen;
-  if (open) {
-    setWobbleOpen(false);
-    setSwashOpen(false);
-  }
-  setYawOpen(open);
-});
-wobbleToggle.addEventListener("click", () => {
-  const open = !wobblePanel.isOpen;
-  if (open) {
-    setYawOpen(false);
-    setSwashOpen(false);
-  }
-  setWobbleOpen(open);
-});
-swashToggle.addEventListener("click", () => {
-  const open = !swashPanel.isOpen;
-  if (open) {
-    setYawOpen(false);
-    setWobbleOpen(false);
-  }
-  setSwashOpen(open);
-});
 telemetry.onStatus((status) => {
   renderLinkThroughput(status);
   telemetryProfile.value = telemetry.profile;
@@ -416,22 +319,17 @@ while (!telemetry.status) {
 }
 connectionState.textContent = "connected";
 connectionState.className = "badge online";
-try {
-  const [minimum, maximum] = await Promise.all([
-    api.getParameter("H_COL_MIN"),
-    api.getParameter("H_COL_MAX"),
-  ]);
-  swashLimits = { min: minimum.value, max: maximum.value };
-} catch (error) {
-  write(
-    `Swashplate limits unavailable: ${error instanceof Error ? error.message : String(error)}`,
-    "error",
-  );
-}
 updateOverlay();
 await passive.reconcile().catch((error) => {
   write(`Passive reconciliation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
 });
+motorPanel.open();
+swashPanel.open();
+void configureYawModel();
+yawRecorder.start();
+yawPanel.open();
+wobbleRecorder.start();
+wobblePanel.open();
 
 window.addEventListener("beforeunload", () => {
   window.clearTimeout(overlayTimer);
@@ -441,6 +339,8 @@ window.addEventListener("beforeunload", () => {
   wobblePanel.dispose();
   swashPanel.dispose();
   motorPanel.dispose();
+  csvPanel.dispose();
+  disclosures.forEach((disclosure) => disclosure.dispose());
   experimentButton.dispose();
   cameraPanel.dispose();
   scene.dispose();

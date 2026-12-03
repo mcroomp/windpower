@@ -1,4 +1,5 @@
 import recordingData from "./demo/pumping-cycle.json";
+import { DemoRequestError, readJournal, snapshotKey } from "./demo/journal";
 import { MavParamType } from "./generated/protocol";
 import { heartbeatState, mavEnum } from "./mav";
 import { TELEMETRY_PROFILES } from "./telemetry-rates";
@@ -7,8 +8,6 @@ import type { JsonObject, LinkHubStatus, MessageRecord, ParameterResult } from "
 const MAX_JOURNAL_RECORDS = 60_000;
 const READ_ONLY = "Recorded SITL replay is read-only. Vehicle commands, calibration, and parameter changes are disabled.";
 const GENERATION = "sitl-replay:1";
-
-class DemoRequestError extends Error {}
 
 function object(value: unknown): JsonObject {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -56,19 +55,6 @@ function parseRecording() {
 }
 
 export const pumpingCycle = parseRecording();
-
-// Match LinkHub's snapshot discriminators; event messages must not be collapsed.
-function snapshotKey(record: MessageRecord): string | null {
-  const keyedField = {
-    NAMED_VALUE_FLOAT: "name", NAMED_VALUE_INT: "name", DEBUG_VECT: "name",
-    DEBUG_FLOAT_ARRAY: "array_id", PID_TUNING: "axis", BATTERY_STATUS: "id",
-  }[record.message];
-  if (record.message === "STATUSTEXT") return null;
-  return JSON.stringify([
-    record.direction, record.system_id, record.component_id, record.message,
-    keyedField ? record.fields[keyedField] : null,
-  ]);
-}
 
 function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
   signal?.throwIfAborted();
@@ -228,32 +214,7 @@ export class DemoBackend {
           await sleep(Math.min(50, Number(url.searchParams.get("wait_ms"))), signal);
           this.advance();
         }
-        const names = url.searchParams.get("messages")?.split(",");
-        const direction = url.searchParams.get("direction");
-        const lag = url.searchParams.get("max_lag_ms");
-        const cutoff = lag === null ? -Infinity : this.now() * 1000 - Number(lag);
-        // Sequences are contiguous within the retained journal, including after trimming.
-        const start = Math.max(0, after - (this.sequence - this.journal.length));
-        let records = this.journal.slice(start).filter((record) =>
-          (!direction || record.direction === direction)
-          && (!names || names.includes(record.message))
-          && record.received_time_ns / 1e6 >= cutoff);
-        if (url.searchParams.get("collapse") === "true") {
-          const latest = new Map<string, MessageRecord>();
-          for (const record of records) {
-            const key = snapshotKey(record);
-            if (key !== null) latest.set(key, record);
-          }
-          records = records.filter((record) => {
-            const key = snapshotKey(record);
-            return key === null || latest.get(key) === record;
-          });
-        }
-        const limit = Number(url.searchParams.get("limit") ?? 1000);
-        if (!Number.isInteger(limit) || limit < 1) throw new DemoRequestError("Journal limit must be a positive integer");
-        const limited = records.length > limit;
-        records = records.slice(0, limit);
-        return json({ records, next_cursor: limited ? records.at(-1)?.cursor : this.cursor });
+        return json(readJournal(this.journal, this.sequence, this.now(), url));
       }
       if (path === "/v1/mavlink/parameters" && method === "GET") {
         return json({ parameters: [...this.parameters.values()] });

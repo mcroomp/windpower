@@ -36,7 +36,7 @@ function cameraStatus(devices: string[] = [], chunks = 0): CameraStatus {
 
 function motor(speed: number, stopping = false): Extract<MotorStatus, { available: true }> {
   return {
-    available: true, connected: true, device: "BLDC", device_id: "m1",
+    available: true, connected: true, device: "BLDC", device_id: "m1", control_id: "control-1",
     running: speed > 0 && !stopping, stopping, speed_percent: speed, target_speed_percent: 0,
     direction: "forward", command_expires_in_ms: null, error: null,
   };

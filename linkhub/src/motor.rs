@@ -19,6 +19,7 @@ pub const NUS_SERVICE_UUID: &str = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 pub const NUS_RX_UUID: &str = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 const SAFE_STOP_COMMAND: &str = "S:0;E:0;B:0\n";
 const PROFILE_INTERVAL: Duration = Duration::from_millis(20);
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 // A full-scale move has 1 s acceleration, 3 s cruise, and 1 s deceleration.
 const MAX_COMMAND_RATE: f64 = 25.0;
 const MAX_COMMAND_ACCELERATION: f64 = 25.0;
@@ -97,6 +98,7 @@ pub struct MotorStatus {
     pub connected: bool,
     pub device: Option<String>,
     pub device_id: Option<String>,
+    pub control_id: Option<String>,
     pub running: bool,
     pub speed_percent: u8,
     pub target_speed_percent: u8,
@@ -118,12 +120,12 @@ pub enum MotorError {
     Stopping,
     #[error("timeout_ms must be in 1..{maximum_ms}")]
     InvalidTimeout { maximum_ms: u64 },
-    #[error("device_id must not be empty")]
-    InvalidDevice,
-    #[error("Stop the motor before scanning for Bluetooth devices")]
-    Running,
+    #[error("Multiple Bluetooth motors match the configured name prefix ({0} devices)")]
+    AmbiguousDevices(usize),
     #[error("The selected Bluetooth motor is no longer connected")]
     DeviceChanged,
+    #[error("Bluetooth motor control session changed; explicitly start the motor again")]
+    ConnectionChanged,
     #[error("Bluetooth motor is disconnected")]
     Disconnected,
     #[error("Bluetooth motor operation failed: {0}")]
@@ -140,7 +142,7 @@ pub trait MotorBackend: Send + 'static {
     fn connect(
         &mut self,
         name_prefix: &str,
-        device_id: Option<&str>,
+        device_id: &str,
         scan_timeout: Duration,
     ) -> impl Future<Output = Result<MotorDevice, MotorError>> + Send;
 
@@ -242,6 +244,7 @@ struct State {
     connected: bool,
     device: Option<String>,
     device_id: Option<String>,
+    control_id: Option<String>,
     running: bool,
     speed_percent: u8,
     direction: MotorDirection,
@@ -260,6 +263,7 @@ impl Default for State {
             connected: false,
             device: None,
             device_id: None,
+            control_id: None,
             running: false,
             speed_percent: 0,
             direction: MotorDirection::Forward,
@@ -350,26 +354,16 @@ pub type MotorHandle = Arc<dyn MotorService>;
 pub trait MotorService: Send + Sync {
     fn status(&self) -> MotorStatus;
 
-    fn scan(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<MotorDevice>, MotorError>> + Send + '_>>;
-
-    fn connect_device(
-        &self,
-        device_id: String,
-    ) -> Pin<Box<dyn Future<Output = Result<String, MotorError>> + Send + '_>>;
-
     fn set_running(
         &self,
         device_id: String,
+        control_id: String,
         speed_percent: u8,
         direction: MotorDirection,
         timeout_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), MotorError>> + Send + '_>>;
 
     fn stop(&self) -> Pin<Box<dyn Future<Output = Result<(), MotorError>> + Send + '_>>;
-
-    fn reconnect(&self) -> Pin<Box<dyn Future<Output = Result<String, MotorError>> + Send + '_>>;
 
     fn close(&self) -> Pin<Box<dyn Future<Output = Result<(), MotorError>> + Send + '_>>;
 }
@@ -396,64 +390,57 @@ impl<B: MotorBackend> MotorController<B> {
         })
     }
 
-    pub async fn connect(&self) -> Result<String, MotorError> {
+    #[cfg(test)]
+    async fn connect(&self) -> Result<String, MotorError> {
         let _operation = self.inner.operation.lock().await;
         if lock(&self.inner.state).connected {
             self.disconnect().await?;
         }
-        self.connect_inner().await
-    }
-
-    pub async fn scan(&self) -> Result<Vec<MotorDevice>, MotorError> {
-        let _operation = self.inner.operation.lock().await;
-        {
-            let state = lock(&self.inner.state);
-            if state.connected && state.running {
-                return Err(MotorError::Running);
-            }
-        }
-        self.inner
-            .backend
-            .lock()
-            .await
-            .scan(
-                &self.inner.config.name_prefix,
-                self.inner.config.scan_timeout,
-            )
-            .await
-    }
-
-    pub async fn connect_device(&self, device_id: String) -> Result<String, MotorError> {
-        if device_id.trim().is_empty() {
-            return Err(MotorError::InvalidDevice);
-        }
-        let _operation = self.inner.operation.lock().await;
-        self.disconnect().await?;
-        lock(&self.inner.state).device_id = Some(device_id);
-        self.connect_inner().await
+        let device = self.connect_inner().await?;
+        self.start_supervisor();
+        Ok(device)
     }
 
     async fn connect_inner(&self) -> Result<String, MotorError> {
-        self.stop_supervisor();
-        let device_id = lock(&self.inner.state).device_id.clone();
         let result = {
             let mut backend = self.inner.backend.lock().await;
-            let device = match backend
-                .connect(
-                    &self.inner.config.name_prefix,
-                    device_id.as_deref(),
-                    self.inner.config.scan_timeout,
-                )
-                .await
-            {
-                Ok(device) => device,
-                Err(error) => return self.record_error(error).await,
-            };
-            if let Err(error) = backend.write(SAFE_STOP_COMMAND).await {
-                let _ = backend.disconnect().await;
-                return self.record_error(error).await;
+            let connection = async {
+                let devices = backend
+                    .scan(
+                        &self.inner.config.name_prefix,
+                        self.inner.config.scan_timeout,
+                    )
+                    .await?;
+                let device = match devices.as_slice() {
+                    [device] => device,
+                    [] => {
+                        return Err(MotorError::Backend(format!(
+                            "No Bluetooth motor found for {}",
+                            self.inner.config.name_prefix
+                        )));
+                    }
+                    _ => return Err(MotorError::AmbiguousDevices(devices.len())),
+                };
+                let connected = backend
+                    .connect(
+                        &self.inner.config.name_prefix,
+                        &device.id,
+                        self.inner.config.scan_timeout,
+                    )
+                    .await?;
+                backend.write(SAFE_STOP_COMMAND).await?;
+                Ok(connected)
             }
-            device
+            .await;
+            match connection {
+                Ok(device) => device,
+                Err(error) => {
+                    if let Err(cleanup_error) = backend.disconnect().await {
+                        tracing::error!(%cleanup_error, "Failed to release Bluetooth motor after connection failure");
+                    }
+                    return self.record_error(error).await;
+                }
+            }
         };
 
         {
@@ -461,6 +448,8 @@ impl<B: MotorBackend> MotorController<B> {
             state.connected = true;
             state.device = Some(result.name.clone());
             state.device_id = Some(result.id.clone());
+            state.control_id = Some(uuid::Uuid::new_v4().to_string());
+            state.stop_epoch += 1;
             mark_stopped(&mut state);
             state.error = None;
         }
@@ -473,7 +462,6 @@ impl<B: MotorBackend> MotorController<B> {
                 json!({ "device": result.name, "device_id": result.id }),
             )
             .await;
-        self.start_supervisor();
         Ok(result.name)
     }
 
@@ -484,6 +472,7 @@ impl<B: MotorBackend> MotorController<B> {
             connected: state.connected,
             device: state.device.clone(),
             device_id: state.device_id.clone(),
+            control_id: state.control_id.clone(),
             running: state.running,
             speed_percent: state.speed_percent,
             target_speed_percent: state.profile.target,
@@ -502,6 +491,7 @@ impl<B: MotorBackend> MotorController<B> {
     pub async fn set_running(
         &self,
         device_id: &str,
+        control_id: &str,
         speed_percent: u8,
         direction: MotorDirection,
         timeout_ms: u64,
@@ -535,6 +525,9 @@ impl<B: MotorBackend> MotorController<B> {
             }
             if state.stop_epoch != epoch || state.stopping {
                 return Err(MotorError::Stopping);
+            }
+            if state.control_id.as_deref() != Some(control_id) {
+                return Err(MotorError::ConnectionChanged);
             }
             if state
                 .expires_at
@@ -586,13 +579,10 @@ impl<B: MotorBackend> MotorController<B> {
         self.smooth_stop("request").await
     }
 
-    pub async fn reconnect(&self) -> Result<String, MotorError> {
-        let _operation = self.inner.operation.lock().await;
-        self.disconnect().await?;
-        self.connect_inner().await
-    }
-
     pub async fn close(&self) -> Result<(), MotorError> {
+        if !lock(&self.inner.state).connected {
+            self.stop_supervisor();
+        }
         let _operation = self.inner.operation.lock().await;
         self.disconnect().await
     }
@@ -671,38 +661,29 @@ impl<B: MotorBackend> MotorService for MotorController<B> {
         MotorController::status(self)
     }
 
-    fn scan(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<MotorDevice>, MotorError>> + Send + '_>> {
-        Box::pin(MotorController::scan(self))
-    }
-
-    fn connect_device(
-        &self,
-        device_id: String,
-    ) -> Pin<Box<dyn Future<Output = Result<String, MotorError>> + Send + '_>> {
-        Box::pin(MotorController::connect_device(self, device_id))
-    }
-
     fn set_running(
         &self,
         device_id: String,
+        control_id: String,
         speed_percent: u8,
         direction: MotorDirection,
         timeout_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), MotorError>> + Send + '_>> {
         Box::pin(async move {
-            MotorController::set_running(self, &device_id, speed_percent, direction, timeout_ms)
-                .await
+            MotorController::set_running(
+                self,
+                &device_id,
+                &control_id,
+                speed_percent,
+                direction,
+                timeout_ms,
+            )
+            .await
         })
     }
 
     fn stop(&self) -> Pin<Box<dyn Future<Output = Result<(), MotorError>> + Send + '_>> {
         Box::pin(MotorController::stop(self))
-    }
-
-    fn reconnect(&self) -> Pin<Box<dyn Future<Output = Result<String, MotorError>> + Send + '_>> {
-        Box::pin(MotorController::reconnect(self))
     }
 
     fn close(&self) -> Pin<Box<dyn Future<Output = Result<(), MotorError>> + Send + '_>> {
@@ -729,6 +710,7 @@ fn begin_stop(state: &mut State) -> bool {
     let began = state.running && !state.stopping;
     if !state.stopping {
         state.stop_epoch += 1;
+        state.control_id = Some(uuid::Uuid::new_v4().to_string());
         state.stopping = true;
         state.expires_at = None;
         state.profile.retarget(0);
@@ -833,15 +815,31 @@ async fn advance_motor<B: MotorBackend>(
 
 async fn supervise<B: MotorBackend>(weak: Weak<Inner<B>>, interval: Duration) {
     let step = PROFILE_INTERVAL.min(interval);
+    let mut delay = Duration::ZERO;
     loop {
-        tokio::time::sleep(step).await;
+        tokio::time::sleep(delay).await;
         let Some(inner) = weak.upgrade() else {
             return;
         };
         let _operation = inner.operation.lock().await;
 
-        if advance_motor(&inner, step).await.is_err() {
-            return;
+        if lock(&inner.state).connected {
+            delay = if advance_motor(&inner, step).await.is_ok() {
+                step
+            } else {
+                RECONNECT_INTERVAL
+            };
+        } else {
+            let motor = MotorController {
+                inner: Arc::clone(&inner),
+            };
+            delay = match motor.connect_inner().await {
+                Ok(_) => step,
+                Err(error) => {
+                    tracing::warn!(%error, "Bluetooth motor auto-connect failed; retrying");
+                    RECONNECT_INTERVAL
+                }
+            };
         }
     }
 }
@@ -932,7 +930,7 @@ mod bluetooth {
         async fn connect(
             &mut self,
             name_prefix: &str,
-            device_id: Option<&str>,
+            device_id: &str,
             scan_timeout: Duration,
         ) -> Result<MotorDevice, MotorError> {
             self.adapter()
@@ -944,14 +942,14 @@ mod bluetooth {
             let result = async {
                 loop {
                     for (peripheral, device) in self.devices(name_prefix).await? {
-                        if device_id.is_none_or(|id| id == device.id) {
+                        if device_id == device.id {
                             return Ok((peripheral, device));
                         }
                     }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(MotorError::Backend(format!(
                             "No Bluetooth motor found for {}",
-                            device_id.unwrap_or(name_prefix)
+                            device_id
                         )));
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -965,23 +963,25 @@ mod bluetooth {
                 .map_err(backend_error)?;
             let found = result?;
 
-            found.0.connect().await.map_err(backend_error)?;
-            found.0.discover_services().await.map_err(backend_error)?;
+            self.peripheral = Some(found.0);
+            let peripheral = self.peripheral.as_ref().ok_or(MotorError::Disconnected)?;
+            peripheral.connect().await.map_err(backend_error)?;
+            peripheral
+                .discover_services()
+                .await
+                .map_err(backend_error)?;
             let service_uuid = Uuid::parse_str(NUS_SERVICE_UUID)
                 .map_err(|error| MotorError::Backend(error.to_string()))?;
-            if !found
-                .0
+            if !peripheral
                 .services()
                 .iter()
                 .any(|service| service.uuid == service_uuid)
             {
-                let _ = found.0.disconnect().await;
                 return Err(MotorError::Backend(format!(
                     "{} does not expose the Nordic UART service",
                     found.1.name
                 )));
             }
-            self.peripheral = Some(found.0);
             Ok(found.1)
         }
 
@@ -1010,7 +1010,11 @@ mod bluetooth {
         }
 
         async fn disconnect(&mut self) -> Result<(), MotorError> {
-            self.adapter = None;
+            if let Some(adapter) = self.adapter.take()
+                && let Err(error) = adapter.stop_scan().await
+            {
+                tracing::warn!(%error, "Failed to stop Bluetooth motor discovery during cleanup");
+            }
             let Some(peripheral) = self.peripheral.take() else {
                 return Ok(());
             };
@@ -1035,7 +1039,9 @@ impl MotorController<BtleplugBackend> {
         config: MotorConfig,
         journal: JournalHandle,
     ) -> Result<Self, MotorError> {
-        Self::with_backend(BtleplugBackend::new().await?, config, Some(journal))
+        let controller = Self::with_backend(BtleplugBackend::new().await?, config, Some(journal))?;
+        controller.start_supervisor();
+        Ok(controller)
     }
 }
 
@@ -1054,6 +1060,9 @@ mod tests {
     struct MockBackend {
         calls: Arc<Mutex<Vec<String>>>,
         fail_writes: Arc<Mutex<bool>>,
+        fail_scan: Arc<Mutex<bool>>,
+        devices: Arc<Mutex<Option<Vec<MotorDevice>>>>,
+        scan_delay: Duration,
     }
 
     impl MotorBackend for MockBackend {
@@ -1063,6 +1072,15 @@ mod tests {
             _scan_timeout: Duration,
         ) -> Result<Vec<MotorDevice>, MotorError> {
             lock(&self.calls).push("scan".to_owned());
+            if !self.scan_delay.is_zero() {
+                tokio::time::sleep(self.scan_delay).await;
+            }
+            if *lock(&self.fail_scan) {
+                return Err(MotorError::Backend("mock adapter unavailable".to_owned()));
+            }
+            if let Some(devices) = &*lock(&self.devices) {
+                return Ok(devices.clone());
+            }
             Ok(vec![MotorDevice {
                 id: "motor-1".to_owned(),
                 name: format!("{name_prefix}-mock"),
@@ -1072,12 +1090,12 @@ mod tests {
         async fn connect(
             &mut self,
             name_prefix: &str,
-            device_id: Option<&str>,
+            device_id: &str,
             _scan_timeout: Duration,
         ) -> Result<MotorDevice, MotorError> {
-            lock(&self.calls).push(format!("connect:{}", device_id.unwrap_or(name_prefix)));
+            lock(&self.calls).push(format!("connect:{device_id}"));
             Ok(MotorDevice {
-                id: device_id.unwrap_or("motor-1").to_owned(),
+                id: device_id.to_owned(),
                 name: format!("{name_prefix}-mock"),
             })
         }
@@ -1121,6 +1139,10 @@ mod tests {
         }
     }
 
+    fn connection(motor: &MotorController<MockBackend>) -> String {
+        motor.status().control_id.unwrap_or_default()
+    }
+
     fn check_profile_step(profile: &mut MotionProfile) {
         let position = profile.position;
         let velocity = profile.velocity;
@@ -1152,17 +1174,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn link_loss_releases_backend_and_allows_scanning_and_reconnection() {
+    async fn link_loss_reconnects_off_and_rejects_the_previous_connections_commands() {
         let backend = MockBackend::default();
         let fail_writes = Arc::clone(&backend.fail_writes);
         let calls = Arc::clone(&backend.calls);
         let motor = MotorController::with_backend(backend, MotorConfig::default(), None).unwrap();
         motor.connect().await.unwrap();
+        let old_connection = connection(&motor);
         motor
-            .set_running("motor-1", 50, MotorDirection::Forward, 2_000)
+            .set_running(
+                "motor-1",
+                &old_connection,
+                50,
+                MotorDirection::Forward,
+                2_000,
+            )
             .await
             .unwrap();
-        assert_eq!(motor.scan().await, Err(MotorError::Running));
         *lock(&fail_writes) = true;
         elapse(500).await;
         let disconnected = motor.status();
@@ -1173,13 +1201,27 @@ mod tests {
         let released_calls = lock(&calls).len();
         elapse(1_000).await;
         assert_eq!(lock(&calls).len(), released_calls);
-        assert_eq!(motor.scan().await.unwrap().len(), 1);
         assert_eq!(motor.status(), disconnected);
         *lock(&fail_writes) = false;
-        motor.connect_device("motor-1".to_owned()).await.unwrap();
+        elapse(1_100).await;
         assert!(motor.status().connected);
         assert!(!motor.status().running);
         assert!(motor.status().error.is_none());
+        assert_ne!(connection(&motor), old_connection);
+        assert_eq!(
+            motor
+                .set_running(
+                    "motor-1",
+                    &old_connection,
+                    50,
+                    MotorDirection::Forward,
+                    2_000
+                )
+                .await,
+            Err(MotorError::ConnectionChanged)
+        );
+        elapse(500).await;
+        assert!(!motor.status().running);
         motor.close().await.unwrap();
     }
 
@@ -1223,7 +1265,13 @@ mod tests {
         let (motor, calls) = test_controller(Duration::from_millis(500), 10_000);
         motor.connect().await.unwrap();
         motor
-            .set_running("motor-1", 100, MotorDirection::Forward, 2_000)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                100,
+                MotorDirection::Forward,
+                2_000,
+            )
             .await
             .unwrap();
         assert_eq!(motor.status().speed_percent, 0);
@@ -1232,7 +1280,13 @@ mod tests {
         for _ in 0..10 {
             elapse(500).await;
             motor
-                .set_running("motor-1", 100, MotorDirection::Forward, 2_000)
+                .set_running(
+                    "motor-1",
+                    &connection(&motor),
+                    100,
+                    MotorDirection::Forward,
+                    2_000,
+                )
                 .await
                 .unwrap();
         }
@@ -1258,14 +1312,26 @@ mod tests {
         let (motor, _) = test_controller(Duration::from_millis(500), 10_000);
         motor.connect().await.unwrap();
         motor
-            .set_running("motor-1", 100, MotorDirection::Forward, 20)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                100,
+                MotorDirection::Forward,
+                20,
+            )
             .await
             .unwrap();
         // The supervisor has not been scheduled yet.
         tokio::time::advance(Duration::from_millis(40)).await;
         assert_eq!(
             motor
-                .set_running("motor-1", 100, MotorDirection::Forward, 2_000)
+                .set_running(
+                    "motor-1",
+                    &connection(&motor),
+                    100,
+                    MotorDirection::Forward,
+                    2_000
+                )
                 .await,
             Err(MotorError::Stopping)
         );
@@ -1278,7 +1344,13 @@ mod tests {
         let (motor, calls) = test_controller(Duration::from_millis(500), 10_000);
         assert_eq!(motor.connect().await.unwrap(), "BLDC-mock");
         motor
-            .set_running("motor-1", 100, MotorDirection::Forward, 1_200)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                100,
+                MotorDirection::Forward,
+                1_200,
+            )
             .await
             .unwrap();
         elapse(1_180).await;
@@ -1297,7 +1369,13 @@ mod tests {
         );
         assert_eq!(
             motor
-                .set_running("motor-1", 100, MotorDirection::Forward, 2_000)
+                .set_running(
+                    "motor-1",
+                    &connection(&motor),
+                    100,
+                    MotorDirection::Forward,
+                    2_000
+                )
                 .await,
             Err(MotorError::Stopping)
         );
@@ -1319,7 +1397,13 @@ mod tests {
         let motor = Arc::new(motor);
         motor.connect().await.unwrap();
         motor
-            .set_running("motor-1", 100, MotorDirection::Forward, 10_000)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                100,
+                MotorDirection::Forward,
+                10_000,
+            )
             .await
             .unwrap();
         elapse(5_000).await;
@@ -1360,7 +1444,13 @@ mod tests {
         let (motor, calls) = test_controller(Duration::from_millis(500), 10_000);
         motor.connect().await.unwrap();
         motor
-            .set_running("motor-1", 100, MotorDirection::Forward, 10_000)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                100,
+                MotorDirection::Forward,
+                10_000,
+            )
             .await
             .unwrap();
         elapse(5_000).await;
@@ -1402,7 +1492,13 @@ mod tests {
         let (motor, _) = test_controller(Duration::from_millis(500), 10_000);
         motor.connect().await.unwrap();
         motor
-            .set_running("motor-1", 100, MotorDirection::Forward, 10_000)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                100,
+                MotorDirection::Forward,
+                10_000,
+            )
             .await
             .unwrap();
         elapse(1_000).await;
@@ -1424,7 +1520,13 @@ mod tests {
         let motor = MotorController::with_backend(backend, MotorConfig::default(), None).unwrap();
         motor.connect().await.unwrap();
         motor
-            .set_running("motor-1", 100, MotorDirection::Forward, 10_000)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                100,
+                MotorDirection::Forward,
+                10_000,
+            )
             .await
             .unwrap();
         elapse(5_000).await;
@@ -1448,31 +1550,31 @@ mod tests {
 
         assert_eq!(
             motor
-                .set_running("motor-1", 10, MotorDirection::Reverse, 1_000)
+                .set_running("motor-1", "", 10, MotorDirection::Reverse, 1_000)
                 .await,
             Err(MotorError::InvalidDirection)
         );
         assert_eq!(
             motor
-                .set_running("motor-1", 0, MotorDirection::Forward, 1_000)
+                .set_running("motor-1", "", 0, MotorDirection::Forward, 1_000)
                 .await,
             Err(MotorError::InvalidSpeed)
         );
         assert_eq!(
             motor
-                .set_running("motor-1", 101, MotorDirection::Forward, 1_000)
+                .set_running("motor-1", "", 101, MotorDirection::Forward, 1_000)
                 .await,
             Err(MotorError::InvalidSpeed)
         );
         assert_eq!(
             motor
-                .set_running("motor-1", 10, MotorDirection::Forward, 0)
+                .set_running("motor-1", "", 10, MotorDirection::Forward, 0)
                 .await,
             Err(MotorError::InvalidTimeout { maximum_ms: 10_000 })
         );
         assert_eq!(
             motor
-                .set_running("motor-1", 10, MotorDirection::Forward, 10_001)
+                .set_running("motor-1", "", 10, MotorDirection::Forward, 10_001)
                 .await,
             Err(MotorError::InvalidTimeout { maximum_ms: 10_000 })
         );
@@ -1484,7 +1586,13 @@ mod tests {
         let (motor, calls) = test_controller(Duration::from_secs(1), 10_000);
         motor.connect().await.unwrap();
         motor
-            .set_running("motor-1", 25, MotorDirection::Forward, 1_000)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                25,
+                MotorDirection::Forward,
+                1_000,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1494,6 +1602,7 @@ mod tests {
                 connected: true,
                 device: Some("BLDC-mock".to_owned()),
                 device_id: Some("motor-1".to_owned()),
+                control_id: motor.status().control_id,
                 running: true,
                 speed_percent: 0,
                 target_speed_percent: 25,
@@ -1506,7 +1615,7 @@ mod tests {
 
         motor.stop().await.unwrap();
         assert!(!motor.status().running);
-        assert_eq!(motor.reconnect().await.unwrap(), "BLDC-mock");
+        assert_eq!(motor.connect().await.unwrap(), "BLDC-mock");
 
         let calls = lock(&calls);
         assert_eq!(
@@ -1514,7 +1623,7 @@ mod tests {
                 .iter()
                 .filter(|call| *call == "connect:motor-1")
                 .count(),
-            1
+            2
         );
         assert!(
             calls
@@ -1527,39 +1636,59 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn device_selection_stops_previous_motor_and_never_starts_selected_motor() {
-        let (motor, calls) = test_controller(Duration::from_secs(1), 10_000);
-        assert_eq!(motor.scan().await.unwrap()[0].id, "motor-1");
-        motor.connect().await.unwrap();
-        motor
-            .set_running("motor-1", 100, MotorDirection::Forward, 10_000)
-            .await
-            .unwrap();
-        elapse(5_000).await;
-        assert_eq!(motor.scan().await, Err(MotorError::Running));
-        let started = Instant::now();
-        motor.connect_device("motor-2".to_owned()).await.unwrap();
-        assert!(started.elapsed() >= Duration::from_secs(5));
-        assert!(!motor.status().running);
-        assert_eq!(motor.status().device_id.as_deref(), Some("motor-2"));
-        let calls: Vec<_> = lock(&calls)
-            .iter()
-            .filter(|call| *call != "H\n")
-            .cloned()
-            .collect();
-        let selection = calls
-            .iter()
-            .position(|call| call == "connect:motor-2")
-            .unwrap();
-        assert_eq!(
-            &calls[selection - 2..=selection + 1],
-            &[
-                SAFE_STOP_COMMAND.to_owned(),
-                "disconnect".to_owned(),
-                "connect:motor-2".to_owned(),
-                SAFE_STOP_COMMAND.to_owned(),
-            ]
+    async fn auto_connection_retries_missing_adapter_and_rejects_zero_or_multiple_matches() {
+        let backend = MockBackend::default();
+        let fail_scan = backend.fail_scan.clone();
+        let devices = backend.devices.clone();
+        let calls = backend.calls.clone();
+        *lock(&fail_scan) = true;
+        let motor = MotorController::with_backend(backend, MotorConfig::default(), None).unwrap();
+        motor.start_supervisor();
+        elapse(20).await;
+        assert!(
+            motor
+                .status()
+                .error
+                .unwrap()
+                .contains("adapter unavailable")
         );
+        *lock(&fail_scan) = false;
+        *lock(&devices) = Some(vec![]);
+        elapse(2_000).await;
+        assert!(motor.status().error.unwrap().contains("No Bluetooth motor"));
+        *lock(&devices) = Some(vec![
+            MotorDevice {
+                id: "motor-1".into(),
+                name: "BLDC A".into(),
+            },
+            MotorDevice {
+                id: "motor-2".into(),
+                name: "BLDC B".into(),
+            },
+        ]);
+        elapse(2_000).await;
+        assert!(
+            motor
+                .status()
+                .error
+                .unwrap()
+                .contains("Multiple Bluetooth motors")
+        );
+        assert!(!lock(&calls).iter().any(|call| call.starts_with("connect:")));
+        lock(&devices).as_mut().unwrap().pop();
+        elapse(2_000).await;
+        assert!(motor.status().connected);
+        assert!(!motor.status().running);
+        assert!(motor.status().error.is_none());
+        assert!(lock(&calls).iter().any(|call| call == SAFE_STOP_COMMAND));
+        assert!(!lock(&calls).iter().any(|call| call.contains("E:1")));
+        let scans = lock(&calls).iter().filter(|call| *call == "scan").count();
+        elapse(3_000).await;
+        assert_eq!(
+            lock(&calls).iter().filter(|call| *call == "scan").count(),
+            scans
+        );
+        motor.close().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1568,13 +1697,19 @@ mod tests {
         motor.connect().await.unwrap();
         for reconnect in [true, false] {
             motor
-                .set_running("motor-1", 100, MotorDirection::Forward, 10_000)
+                .set_running(
+                    "motor-1",
+                    &connection(&motor),
+                    100,
+                    MotorDirection::Forward,
+                    10_000,
+                )
                 .await
                 .unwrap();
             elapse(5_000).await;
             let started = Instant::now();
             if reconnect {
-                motor.reconnect().await.unwrap();
+                motor.connect().await.unwrap();
             } else {
                 motor.close().await.unwrap();
             }
@@ -1606,7 +1741,13 @@ mod tests {
             let motor = motor.clone();
             tokio::spawn(async move {
                 motor
-                    .set_running("motor-1", 100, MotorDirection::Forward, 10_000)
+                    .set_running(
+                        "motor-1",
+                        &connection(&motor),
+                        100,
+                        MotorDirection::Forward,
+                        10_000,
+                    )
                     .await
             })
         };
@@ -1618,24 +1759,69 @@ mod tests {
         motor.close().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn empty_device_selection_does_not_touch_backend() {
-        let (motor, calls) = test_controller(Duration::from_secs(1), 10_000);
-        assert_eq!(
-            motor.connect_device(" ".to_owned()).await,
-            Err(MotorError::InvalidDevice)
-        );
-        assert!(lock(&calls).is_empty());
+    #[tokio::test(start_paused = true)]
+    async fn stopped_or_expired_control_sessions_cannot_restart_the_motor() {
+        let (motor, _) = test_controller(Duration::from_millis(500), 10_000);
+        motor.connect().await.unwrap();
+        for expire in [false, true] {
+            let control = connection(&motor);
+            motor
+                .set_running("motor-1", &control, 30, MotorDirection::Forward, 2_000)
+                .await
+                .unwrap();
+            elapse(500).await;
+            if expire {
+                elapse(5_000).await;
+            } else {
+                motor.stop().await.unwrap();
+            }
+            assert!(!motor.status().running);
+            assert_eq!(motor.status().speed_percent, 0);
+            assert_ne!(connection(&motor), control);
+            assert_eq!(
+                motor
+                    .set_running("motor-1", &control, 30, MotorDirection::Forward, 2_000)
+                    .await,
+                Err(MotorError::ConnectionChanged)
+            );
+            elapse(2_000).await;
+            assert!(!motor.status().running);
+        }
+        motor.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_cancels_pending_discovery_without_reconnecting() {
+        let backend = MockBackend {
+            scan_delay: Duration::from_secs(60),
+            ..MockBackend::default()
+        };
+        let calls = backend.calls.clone();
+        let motor = MotorController::with_backend(backend, MotorConfig::default(), None).unwrap();
+        motor.start_supervisor();
+        elapse(20).await;
+        assert_eq!(&*lock(&calls), &["scan"]);
+        motor.close().await.unwrap();
+        let stopped_calls = lock(&calls).clone();
+        elapse(3_000).await;
+        assert_eq!(*lock(&calls), stopped_calls);
+        assert!(!motor.status().connected);
     }
 
     #[tokio::test]
     async fn stale_commands_cannot_power_a_different_device() {
         let (motor, calls) = test_controller(Duration::from_secs(1), 10_000);
-        motor.connect_device("motor-2".to_owned()).await.unwrap();
+        motor.connect().await.unwrap();
         let before = lock(&calls).len();
         assert_eq!(
             motor
-                .set_running("motor-1", 25, MotorDirection::Forward, 2_000)
+                .set_running(
+                    "motor-2",
+                    &connection(&motor),
+                    25,
+                    MotorDirection::Forward,
+                    2_000
+                )
                 .await,
             Err(MotorError::DeviceChanged)
         );
@@ -1659,25 +1845,49 @@ mod tests {
         motor.connect().await.unwrap();
         for speed in [20, 20, 20, 40] {
             motor
-                .set_running("motor-1", speed, MotorDirection::Forward, 1_000)
+                .set_running(
+                    "motor-1",
+                    &connection(&motor),
+                    speed,
+                    MotorDirection::Forward,
+                    1_000,
+                )
                 .await
                 .unwrap();
         }
         elapse(4_000).await;
         motor
-            .set_running("motor-1", 30, MotorDirection::Forward, 10_000)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                30,
+                MotorDirection::Forward,
+                10_000,
+            )
             .await
             .unwrap();
         motor.stop().await.unwrap();
         motor
-            .set_running("motor-1", 30, MotorDirection::Forward, 10_000)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                30,
+                MotorDirection::Forward,
+                10_000,
+            )
             .await
             .unwrap();
         motor.close().await.unwrap();
         motor.connect().await.unwrap();
         *lock(&failures) = true;
         motor
-            .set_running("motor-1", 30, MotorDirection::Forward, 10_000)
+            .set_running(
+                "motor-1",
+                &connection(&motor),
+                30,
+                MotorDirection::Forward,
+                10_000,
+            )
             .await
             .unwrap();
         elapse(600).await;
@@ -1728,7 +1938,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_device_selection_and_leased_commands() {
+    async fn http_automatic_connection_and_connection_bound_commands() {
         async fn call(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
             let response = app
                 .clone()
@@ -1757,38 +1967,40 @@ mod tests {
         let motor = Arc::new(motor);
         let app = crate::http::router_with_motor(journal.clone(), None, Some(motor.clone()));
 
-        let (code, devices) = call(&app, "GET", "/v1/motor/devices", json!({})).await;
-        assert_eq!(code, StatusCode::OK);
-        assert_eq!(devices["devices"][0]["id"], "motor-1");
-
-        let (code, status) = call(
-            &app,
-            "POST",
-            "/v1/motor/connect",
-            json!({"device_id": "motor-1"}),
-        )
-        .await;
+        motor.start_supervisor();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !motor.status().connected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let control_id = connection(&motor);
+        let (code, status) = call(&app, "GET", "/v1/motor", json!({})).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(status["connected"], true);
         assert_eq!(status["running"], false);
         assert_eq!(status["device_id"], "motor-1");
 
         let (code, _) = call(&app, "PUT", "/v1/motor", json!({
-            "device_id": "wrong", "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
+            "device_id": "wrong", "control_id": control_id, "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
         })).await;
         assert_eq!(code, StatusCode::CONFLICT);
         let (code, error) = call(&app, "PUT", "/v1/motor", json!({
-            "device_id": "motor-1", "speed_percent": 10, "direction": "reverse", "timeout_ms": 2000
+            "device_id": "motor-1", "control_id": control_id, "speed_percent": 10, "direction": "reverse", "timeout_ms": 2000
         })).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert_eq!(error["error"], "invalid_motor_command");
+        let (code, error) = call(&app, "PUT", "/v1/motor", json!({
+            "device_id": "motor-1", "control_id": "old-connection", "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
+        })).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(error["error"], "motor_connection_changed");
         let (code, status) = call(&app, "PUT", "/v1/motor", json!({
-            "device_id": "motor-1", "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
+            "device_id": "motor-1", "control_id": control_id, "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
         })).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(status["running"], true);
-        let (code, _) = call(&app, "GET", "/v1/motor/devices", json!({})).await;
-        assert_eq!(code, StatusCode::CONFLICT);
         let (code, status) = call(&app, "POST", "/v1/motor/stop", json!({})).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(status["running"], false);

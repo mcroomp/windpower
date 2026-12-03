@@ -129,13 +129,14 @@ impl IntoResponse for ApiError {
             Self::Motor(
                 MotorError::InvalidSpeed
                 | MotorError::InvalidDirection
-                | MotorError::InvalidTimeout { .. }
-                | MotorError::InvalidDevice,
+                | MotorError::InvalidTimeout { .. },
             ) => (StatusCode::BAD_REQUEST, "invalid_motor_command"),
-            Self::Motor(MotorError::Running) => (StatusCode::CONFLICT, "motor_running"),
             Self::Motor(MotorError::Stopping) => (StatusCode::CONFLICT, "motor_stopping"),
             Self::Motor(MotorError::DeviceChanged) => {
                 (StatusCode::CONFLICT, "motor_device_changed")
+            }
+            Self::Motor(MotorError::ConnectionChanged) => {
+                (StatusCode::CONFLICT, "motor_connection_changed")
             }
             Self::Motor(_) => (StatusCode::SERVICE_UNAVAILABLE, "motor_unavailable"),
             Self::Experiment(
@@ -303,10 +304,7 @@ pub fn router_with_motor_and_static(
         )
         .route("/v1/mavlink/transfers/{id}/content", get(transfer_content))
         .route("/v1/motor", get(motor_status).put(set_motor))
-        .route("/v1/motor/devices", get(motor_devices))
-        .route("/v1/motor/connect", axum::routing::post(connect_motor))
         .route("/v1/motor/stop", axum::routing::post(stop_motor))
-        .route("/v1/motor/reconnect", axum::routing::post(reconnect_motor))
         .route("/v1/experiment", get(experiment_status))
         .route(
             "/v1/experiment/start",
@@ -1494,30 +1492,10 @@ async fn motor_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     ))
 }
 
-async fn motor_devices(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let devices = require_motor(&state)?.scan().await?;
-    Ok(Json(json!({ "devices": devices })))
-}
-
-#[derive(Debug, Deserialize)]
-struct ConnectMotorRequest {
-    device_id: String,
-}
-
-async fn connect_motor(
-    State(state): State<Arc<AppState>>,
-    Json(request): Json<ConnectMotorRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let motor = require_motor(&state)?;
-    motor.connect_device(request.device_id).await?;
-    Ok(Json(
-        serde_json::to_value(motor.status()).expect("motor status is serializable"),
-    ))
-}
-
 #[derive(Debug, Deserialize)]
 struct SetMotorRequest {
     device_id: String,
+    control_id: String,
     speed_percent: u8,
     direction: MotorDirection,
     timeout_ms: u64,
@@ -1531,6 +1509,7 @@ async fn set_motor(
     motor
         .set_running(
             request.device_id,
+            request.control_id,
             request.speed_percent,
             request.direction,
             request.timeout_ms,
@@ -1547,17 +1526,6 @@ async fn stop_motor(State(state): State<Arc<AppState>>) -> Result<Json<Value>, A
     Ok(Json(
         serde_json::to_value(motor.status()).expect("motor status is serializable"),
     ))
-}
-
-async fn reconnect_motor(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let motor = require_motor(&state)?;
-    let device = motor.reconnect().await?;
-    let mut status = serde_json::to_value(motor.status()).expect("motor status is serializable");
-    status
-        .as_object_mut()
-        .expect("motor status is an object")
-        .insert("device".to_owned(), Value::String(device));
-    Ok(Json(status))
 }
 
 async fn experiment_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {

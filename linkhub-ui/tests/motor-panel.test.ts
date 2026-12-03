@@ -2,10 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MotorPanel } from "../src/motor-panel";
 import type { MotorStatus } from "../src/types";
 
-class FakeOption {
-  constructor(public text: string, public value: string) {}
-}
-
 class Element extends EventTarget {
   innerHTML = "";
   textContent = "";
@@ -18,13 +14,7 @@ class Element extends EventTarget {
     this.disabledValue = value;
   }
   value = "";
-  options: FakeOption[] = [];
   classList = { toggle: vi.fn() };
-  add(option: FakeOption): void { this.options.push(option); }
-  replaceChildren(...options: FakeOption[]): void {
-    this.options = options;
-    this.value = options[0]?.value ?? "";
-  }
 }
 
 function fakeExperiment(running: boolean) {
@@ -61,19 +51,12 @@ function setup(initial: MotorStatus = connected(), experimentRunning = true) {
   const doc = Object.assign(new EventTarget(), { hidden: false, createElement: () => root });
   vi.stubGlobal("document", doc);
   vi.stubGlobal("window", new EventTarget());
-  vi.stubGlobal("Option", FakeOption);
   let status = initial;
   const api = {
     motorStatus: vi.fn(async () => status),
-    motorDevices: vi.fn(async () => ({ devices: [
-      { id: "motor-1", name: "BLDC A" }, { id: "motor-2", name: "BLDC B" },
-    ] })),
-    connectMotor: vi.fn(async (id: string) => {
-      status = { ...connected(), device_id: id, device: id };
-      return status;
-    }),
-    runMotor: vi.fn(async (_id: string, speed: number): Promise<MotorStatus> => {
-      status = { ...connected(), running: true, speed_percent: speed, target_speed_percent: speed, command_expires_in_ms: 2000 };
+    runMotor: vi.fn(async (_id: string, _connection: string, speed: number): Promise<MotorStatus> => {
+      if (!status.available) throw new Error("Motor unavailable");
+      status = { ...status, running: true, speed_percent: speed, target_speed_percent: speed, command_expires_in_ms: 2000 };
       return status;
     }),
     stopMotor: vi.fn(async () => { status = connected(); return status; }),
@@ -89,7 +72,7 @@ function setup(initial: MotorStatus = connected(), experimentRunning = true) {
 
 function connected(): Extract<MotorStatus, { available: true }> {
   return {
-    available: true, connected: true, device: "BLDC A", device_id: "motor-1",
+    available: true, connected: true, device: "BLDC A", device_id: "motor-1", control_id: "connection-1",
     running: false, speed_percent: 0, direction: "forward",
     target_speed_percent: 0, stopping: false,
     command_expires_in_ms: null, error: null,
@@ -119,24 +102,22 @@ describe("Bluetooth motor panel", () => {
       speed_percent: 30, target_speed_percent: 80, error: "Bluetooth motor is disconnected",
     });
     await vi.advanceTimersByTimeAsync(500);
-    expect(elements.get("state")!.textContent).toContain("Disconnected - motor state unconfirmed");
+    expect(elements.get("state")!.textContent).toContain("LinkHub is retrying connection");
     expect(elements.get("state")!.textContent).toContain("Bluetooth motor is disconnected");
-    expect(elements.get("scan")!.disabled).toBe(false);
-    expect(elements.get("device")!.disabled).toBe(false);
-    expect(elements.get("connect")!.disabled).toBe(false);
     expect(elements.get("on")!.disabled).toBe(true);
     expect(elements.get("off")!.disabled).toBe(true);
     expect(speed.disabled).toBe(true);
     expect(api.stopMotor).not.toHaveBeenCalled();
     expect(write).toHaveBeenCalledTimes(1);
-    await panel.connect();
+    setStatus({ ...connected(), control_id: "connection-2" });
+    await vi.advanceTimersByTimeAsync(500);
     expect(elements.get("on")!.disabled).toBe(false);
     expect(api.runMotor).not.toHaveBeenCalled();
     panel.dispose();
   });
 
   it("revokes its lease on Bluetooth loss without attempting an impossible stop or restarting", async () => {
-    const { panel, api, setStatus, elements } = setup();
+    const { panel, api, setStatus } = setup();
     await panel.turnOn();
     setStatus({
       ...connected(), connected: false, running: true, speed_percent: 10,
@@ -146,8 +127,7 @@ describe("Bluetooth motor panel", () => {
     await vi.advanceTimersByTimeAsync(1500);
     expect(api.runMotor).toHaveBeenCalledTimes(1);
     expect(api.stopMotor).not.toHaveBeenCalled();
-    expect(elements.get("connect")!.disabled).toBe(false);
-    await panel.connect();
+    setStatus({ ...connected(), control_id: "connection-2" });
     await vi.advanceTimersByTimeAsync(1500);
     expect(api.runMotor).toHaveBeenCalledTimes(1);
     await panel.turnOn();
@@ -169,7 +149,6 @@ describe("Bluetooth motor panel", () => {
     expect(api.runMotor).toHaveBeenCalledTimes(1);
     expect(api.stopMotor).not.toHaveBeenCalled();
     expect(elements.get("on")!.disabled).toBe(true);
-    expect(elements.get("connect")!.disabled).toBe(false);
     panel.dispose();
   });
 
@@ -194,7 +173,6 @@ describe("Bluetooth motor panel", () => {
     let finish: (status: MotorStatus) => void = () => { throw new Error("No pending refresh"); };
     api.motorStatus.mockImplementationOnce(() => new Promise<MotorStatus>((resolve) => { finish = resolve; }));
     await vi.advanceTimersByTimeAsync(500);
-    expect(elements.get("device")!.disabled).toBe(false);
     expect(elements.get("on")!.disabled).toBe(false);
     expect(elements.get("speed")!.disabled).toBe(false);
     expect([...elements.values()].map((element) => element.disabledChanges)).toEqual(before);
@@ -220,27 +198,41 @@ describe("Bluetooth motor panel", () => {
     panel.dispose();
   });
 
-  it("scans and connects the explicitly selected device without starting it", async () => {
+  it("shows an automatically connected motor without manual setup or starting it", async () => {
     const { panel, api, elements } = setup();
-    await panel.scan();
-    expect(elements.get("device")!.options.map((option) => option.value)).toEqual(["", "motor-1", "motor-2"]);
-    elements.get("device")!.value = "motor-2";
-    await panel.connect();
-    expect(api.connectMotor).toHaveBeenCalledWith("motor-2");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(elements.has("device")).toBe(false);
+    expect(elements.has("scan")).toBe(false);
+    expect(elements.has("connect")).toBe(false);
+    expect(elements.get("state")!.textContent).toBe("OFF - BLDC A");
     expect(api.runMotor).not.toHaveBeenCalled();
+    panel.dispose();
+  });
+
+  it("never starts through polling, connecting, or slider changes before the Start click", async () => {
+    const { panel, api, speed, elements } = setup();
+    await vi.advanceTimersByTimeAsync(5000);
+    speed.value = "50";
+    speed.dispatchEvent(new Event("input"));
+    speed.dispatchEvent(new Event("change"));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(api.runMotor).not.toHaveBeenCalled();
+    elements.get("on")!.dispatchEvent(new Event("click"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.runMotor).toHaveBeenCalledOnce();
     panel.dispose();
   });
 
   it("renews a two-second lease every 500 ms and stops when closed", async () => {
     const { panel, api, speed } = setup();
     await panel.turnOn();
-    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", 10, "forward", 2000);
+    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", "connection-1", 10, "forward", 2000);
     await vi.advanceTimersByTimeAsync(500);
     expect(api.runMotor).toHaveBeenCalledTimes(2);
     speed.value = "25";
     speed.dispatchEvent(new Event("change"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", 25, "forward", 2000);
+    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", "connection-1", 25, "forward", 2000);
     panel.close();
     await vi.advanceTimersByTimeAsync(0);
     expect(api.stopMotor).toHaveBeenCalledTimes(1);
@@ -318,10 +310,9 @@ describe("Bluetooth motor panel", () => {
   it("renders a disabled backend without attempting Bluetooth access", async () => {
     const { panel, api, elements } = setup({ available: false });
     await vi.advanceTimersByTimeAsync(0);
-    expect(elements.get("scan")!.disabled).toBe(true);
     expect(elements.get("on")!.disabled).toBe(true);
     expect(elements.get("state")!.textContent).toContain("disabled");
-    expect(api.motorDevices).not.toHaveBeenCalled();
+    expect(api.runMotor).not.toHaveBeenCalled();
     panel.dispose();
   });
 
@@ -372,7 +363,20 @@ describe("Bluetooth motor panel", () => {
     setStatus({ ...connected(), device_id: "motor-2", running: true });
     await vi.advanceTimersByTimeAsync(500);
     expect(api.runMotor).toHaveBeenCalledTimes(1);
-    expect(api.stopMotor).toHaveBeenCalledTimes(1);
+    expect(api.stopMotor).not.toHaveBeenCalled();
+    panel.dispose();
+  });
+
+  it("does not renew or stop a new connection to the same device without an explicit start", async () => {
+    const { panel, api, setStatus, elements } = setup();
+    await panel.turnOn();
+    setStatus({ ...connected(), control_id: "connection-2" });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(api.runMotor).toHaveBeenCalledTimes(1);
+    expect(api.stopMotor).not.toHaveBeenCalled();
+    expect(elements.get("on")!.disabled).toBe(false);
+    await panel.turnOn();
+    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", "connection-2", 10, "forward", 2000);
     panel.dispose();
   });
 });

@@ -44,7 +44,7 @@ describe("yaw trim sweep", () => {
     const api = new LinkHubApi();
     vi.spyOn(console, "log").mockImplementation(() => {});
     const motorStop = vi.spyOn(api, "stopMotor").mockResolvedValue({
-      available: true, connected: true, device: "test", device_id: "motor-1",
+      available: true, connected: true, device: "test", device_id: "motor-1", control_id: "control-1",
       running: false, speed_percent: 0, target_speed_percent: 0, stopping: false,
       direction: "forward", command_expires_in_ms: null, error: null,
     });
