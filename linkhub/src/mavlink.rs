@@ -29,7 +29,7 @@ use crate::{
     journal::{JournalError, JournalHandle},
     link_events::{FailureRepeats, LinkEvent, LinkEvents},
     protocol::transport::{BoxFuture, ReceivedMessage, Transport, TransportError},
-    records::{Direction, MavlinkFrame, RecordPayload, wall_time_ns},
+    records::{Direction, MavlinkFrame, RecordPayload},
 };
 
 pub(crate) const HEARTBEAT_MESSAGE_ID: u32 = 0;
@@ -609,7 +609,12 @@ async fn run_link(
                     }
                 }
                 Err((error, error_kind)) => {
-                    record_failure(&status_tx, "open", format!("{target}: {error}"));
+                    record_failure(
+                        &status_tx,
+                        "open",
+                        format!("{target}: {error}"),
+                        events.now_ns(),
+                    );
                     if let Some(repeat_count) =
                         repeats.observe("session", format!("open:{target}:{error}"))
                     {
@@ -724,7 +729,7 @@ async fn resolve_transport(
                 }
                 Err(failure) => {
                     tracing::debug!(error = %failure, "serial discovery found no MAVLink device yet");
-                    record_failure(status_tx, "scan", &failure.message);
+                    record_failure(status_tx, "scan", &failure.message, events.now_ns());
                     status_tx.send_modify(|status| {
                         status.last_scan = Some(failure.report.clone());
                     });
@@ -756,7 +761,7 @@ async fn resolve_transport(
             match crate::ble::connect(config).await {
                 Ok(found) => Some(ResolvedTransport::Ble(found)),
                 Err(error) => {
-                    record_failure(status_tx, "scan", &error);
+                    record_failure(status_tx, "scan", &error, events.now_ns());
                     if let Some(repeat_count) =
                         repeats.observe("scan", format!("ble:{}:{error}", config.device_name))
                     {
@@ -804,7 +809,7 @@ where
     let clock_epoch = match context.journal.begin_clock_epoch().await {
         Ok(epoch) => epoch,
         Err(error) => {
-            record_failure(context.status_tx, "open", &error);
+            record_failure(context.status_tx, "open", &error, context.journal.now_ns());
             context
                 .status_tx
                 .send_modify(|status| status.connected = false);
@@ -812,7 +817,7 @@ where
             return false;
         }
     };
-    let opened_ns = wall_time_ns();
+    let opened_ns = context.journal.now_ns();
     let opened_at = time::Instant::now();
     let received_before = context.status_tx.borrow().received_messages;
     context.status_tx.send_modify(|status| {
@@ -871,7 +876,7 @@ where
     // lingering on a link that is no longer trustworthy.
     let clock_epoch = journal.begin_clock_epoch().await.unwrap_or(clock_epoch);
     let stage = if reached_ready { "link" } else { "acquire" };
-    record_failure(&status_tx, stage, &error);
+    record_failure(&status_tx, stage, &error, journal.now_ns());
     let (received_messages, last_received_ns) = {
         let status = status_tx.borrow();
         (status.received_messages, status.last_received_ns)
@@ -899,7 +904,7 @@ where
                 connected_ms,
                 received_messages,
                 ms_since_last_received: last_received_ns
-                    .map(|ns| wall_time_ns().saturating_sub(ns) / 1_000_000),
+                    .map(|ns| journal.now_ns().saturating_sub(ns) / 1_000_000),
             })
             .await;
     } else if let Some(repeat_count) =
@@ -925,6 +930,7 @@ fn record_failure(
     status_tx: &watch::Sender<LinkStatus>,
     stage: &str,
     error: impl std::fmt::Display,
+    now_ns: u64,
 ) {
     status_tx.send_modify(|status| {
         status.connected = false;
@@ -934,7 +940,7 @@ fn record_failure(
         status.native_usb = false;
         status.error = Some(error.to_string());
         status.last_error_stage = Some(stage.to_owned());
-        status.last_error_ns = Some(wall_time_ns());
+        status.last_error_ns = Some(now_ns);
         status.consecutive_failures += 1;
     });
 }
@@ -959,7 +965,12 @@ where
         tx_sequence,
     } = context;
     let (receive_tx, mut receive_rx) = mpsc::channel(256);
-    let receive_task = tokio::spawn(receive_messages(reader, receive_tx, status_tx.clone()));
+    let receive_task = tokio::spawn(receive_messages(
+        reader,
+        receive_tx,
+        status_tx.clone(),
+        journal.clock().clone(),
+    ));
     let mut heartbeat = time::interval(config.heartbeat_interval);
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let now = time::Instant::now();
@@ -1004,8 +1015,8 @@ where
                 let Some(received_frame) = received_frame else {
                     break Err(LinkError::Receive("MAVLink receive task stopped".to_owned()));
                 };
-                let decoded = match received_frame {
-                    Ok(decoded) => decoded,
+                let frame = match received_frame {
+                    Ok(frame) => frame,
                     Err(error) => break Err(LinkError::Receive(error)),
                 };
                 archive_received(
@@ -1015,7 +1026,7 @@ where
                     status_tx,
                     components_tx,
                     components,
-                    decoded,
+                    frame,
                 ).await?;
             }
             command = outbound.recv() => {
@@ -1053,16 +1064,29 @@ where
     result
 }
 
+struct ReceivedFrame {
+    decoded: DecodedMessage,
+    received_time_ns: u64,
+}
+
 async fn receive_messages<R>(
     reader: R,
-    sender: mpsc::Sender<Result<DecodedMessage, String>>,
+    sender: mpsc::Sender<Result<ReceivedFrame, String>>,
     status_tx: watch::Sender<LinkStatus>,
+    clock: crate::clock::UtcClock,
 ) where
     R: AsyncRead + Unpin + Send,
 {
     let mut receiver = FrameReader::new(Box::new(reader));
     loop {
-        let result = receiver.recv().await.map_err(|error| error.to_string());
+        let result = receiver
+            .recv()
+            .await
+            .map(|decoded| ReceivedFrame {
+                decoded,
+                received_time_ns: clock.now_ns(),
+            })
+            .map_err(|error| error.to_string());
         let dropped = receiver.take_dropped_frames();
         if dropped > 0 {
             status_tx.send_modify(|status| status.dropped_frames += dropped);
@@ -1081,9 +1105,12 @@ async fn archive_received(
     status_tx: &watch::Sender<LinkStatus>,
     components_tx: &watch::Sender<Vec<ComponentInfo>>,
     components: &mut BTreeMap<(u8, u8), ComponentInfo>,
-    decoded: DecodedMessage,
+    frame: ReceivedFrame,
 ) -> Result<(), LinkError> {
-    let now = wall_time_ns();
+    let ReceivedFrame {
+        decoded,
+        received_time_ns: now,
+    } = frame;
     let frame_bytes = decoded.raw.len() as u64;
     let message_name = decoded.name.clone();
     let system_id = decoded.system_id;
@@ -1098,15 +1125,9 @@ async fn archive_received(
         let _ = components_tx.send(components.values().cloned().collect());
     }
     let record = decoded_frame(&config.id, Direction::Rx, &decoded);
-    let payload = RecordPayload::MavlinkFrame(record);
-    let journal_sequence = match time_boot_ms {
-        Some(time_boot_ms) => {
-            journal
-                .append_with_time_boot_ms(payload, None, time_boot_ms)
-                .await?
-        }
-        None => journal.append(payload, None).await?,
-    };
+    let journal_sequence = journal
+        .append_received_frame(record, now, time_boot_ms)
+        .await?;
     let _ = received.send(Arc::new(ReceivedMessage {
         cursor: format!("v1:{journal_sequence}"),
         system_id,
@@ -1295,6 +1316,90 @@ mod tests {
     use uuid::Uuid;
 
     use crate::journal::JournalConfig;
+
+    #[tokio::test]
+    async fn receipt_timestamp_precedes_queue_and_archive_processing() {
+        let (reader, mut writer) = tokio::io::duplex(1024);
+        let (sender, mut receiver) = mpsc::channel(4);
+        let queued = sender.clone();
+        let (status_tx, _) = watch::channel(LinkStatus::default());
+        let clock = crate::clock::UtcClock::default();
+        let sample = crate::clock::TimeSynchronizer::synchronize(
+            &crate::clock::tests::TestSynchronizer(Ok(5_000_000_000)),
+        )
+        .await
+        .unwrap();
+        clock.synchronize(&sample);
+        let receive_task = tokio::spawn(receive_messages(
+            reader,
+            sender,
+            status_tx.clone(),
+            clock.clone(),
+        ));
+        let before_receive = clock.now_ns();
+        writer
+            .write_all(&heartbeat(1, 1, 1))
+            .await
+            .expect("first frame");
+        time::timeout(Duration::from_secs(2), async {
+            while queued.capacity() == 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first frame queued");
+        let after_first_receive = clock.now_ns();
+        writer
+            .write_all(&heartbeat(2, 1, 1))
+            .await
+            .expect("second frame");
+        time::timeout(Duration::from_secs(2), async {
+            while queued.capacity() > 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second frame queued");
+        let before_archive = clock.now_ns();
+        let temp = TempDir::new().expect("temp directory");
+        let (journal, journal_task) =
+            JournalHandle::start(JournalConfig::for_directory(temp.path(), Uuid::new_v4()))
+                .await
+                .expect("journal");
+        let config = MavlinkLinkConfig::sitl("127.0.0.1:5760".parse().expect("address"));
+        let (received, _) = broadcast::channel(4);
+        let (components_tx, _) = watch::channel(Vec::new());
+        let mut components = BTreeMap::new();
+        let mut times = Vec::new();
+        for _ in 0..2 {
+            let frame = receiver
+                .recv()
+                .await
+                .expect("queued frame")
+                .expect("decoded");
+            times.push(frame.received_time_ns);
+            archive_received(
+                &config,
+                &journal,
+                &received,
+                &status_tx,
+                &components_tx,
+                &mut components,
+                frame,
+            )
+            .await
+            .expect("archive");
+        }
+        assert!(times[0] >= before_receive && times[0] <= after_first_receive);
+        assert!(times[1] >= after_first_receive && times[1] <= before_archive);
+        let records = journal.records_after(0).await.expect("records");
+        assert_eq!(records[0].ingest_time_ns, times[0]);
+        assert_eq!(records[1].ingest_time_ns, times[1]);
+        assert_eq!(status_tx.borrow().last_received_ns, Some(times[1]));
+        receive_task.abort();
+        journal.shutdown().await.expect("shutdown");
+        journal_task.await.expect("journal task");
+    }
 
     #[tokio::test]
     async fn udp_link_receives_multiple_frames_and_journals_both_directions() {

@@ -1,20 +1,21 @@
 import type { LinkHubApi } from "./api";
-import type { CsvStatus } from "./types";
-import { CSV_INPUTS, CsvModel, csvValues } from "./csv-model";
+import type { CsvStatus, ExperimentInfo } from "./types";
+import {
+  CSV_INPUTS, CSV_ZERO_SECONDS, CsvCalibration, CsvModel, csvRecentZero, csvSeries, csvValues, cursorSequence,
+  type CsvZero,
+} from "./csv-model";
 import { drawCsvChart } from "./csv-chart";
 
 const WINDOW_SECONDS = 5 * 60;
-
-function cursorSequence(cursor: string): bigint {
-  if (!/^v1:\d+$/.test(cursor)) throw new Error(`Invalid journal cursor: ${cursor}`);
-  return BigInt(cursor.slice(3));
-}
 
 export class CsvPanel {
   private readonly controller = new AbortController();
   private readonly state: HTMLElement;
   private readonly rows: HTMLElement;
-  private readonly canvas: HTMLCanvasElement;
+  private readonly canvases: HTMLCanvasElement[];
+  private readonly zeroState: HTMLElement;
+  private readonly zeroButton: HTMLButtonElement;
+  private readonly clearZeroButton: HTMLButtonElement;
   private readonly timing: HTMLElement;
   private readonly observer: ResizeObserver;
   private readonly model = new CsvModel();
@@ -26,27 +27,44 @@ export class CsvPanel {
   private received = false;
   private disposed = false;
   private lastError: string | null = null;
+  private calibration: CsvCalibration | null = null;
+  private calibrationCursor = "v1:0";
+  private manualZero: CsvZero | null = null;
+  private status: CsvStatus | null = null;
+  private experimentElapsed = 0;
+  private serverTime: { seconds: number; at: number } | null = null;
 
   constructor(
     private readonly button: HTMLButtonElement,
     private readonly root: HTMLElement,
-    private readonly api: Pick<LinkHubApi, "csvStatus" | "csvSamples" | "serviceStatus">,
+    private readonly api: Pick<LinkHubApi, "csvStatus" | "csvSamples" | "serviceStatus" | "experiment">,
     private readonly onError: (message: string) => void,
   ) {
     root.innerHTML = `
-      <div class="csv-head"><h2>CSVs</h2><span data-csv="state" role="status"></span></div>
-      <canvas class="csv-chart" data-csv="chart" aria-label="Last five minutes of raw A1, A2, B1 and B2 ADC counts with trailing one-second averages"></canvas>
+      <div class="csv-head"><h2>CSVs</h2><span data-csv="state" role="status"></span>
+        <button type="button" data-csv="zero-button" title="Average each input over the last 5 seconds received and display readings relative to it">Zero gauges</button>
+        <button type="button" data-csv="clear-zero" hidden>Clear zero</button>
+      </div>
+      <div data-csv="zero" role="status"></div>
+      ${CSV_INPUTS.map((input) => `<canvas class="csv-chart" data-csv="chart-${input}" aria-label="${input} ADC counts and trailing one-second average, symmetric 95th-percentile magnitude scale"></canvas>`).join("\n")}
       <div data-csv="timing" role="status"></div>
       <div class="csv-rows" data-csv="rows"></div>
     `;
     this.state = this.element('[data-csv="state"]');
     this.rows = this.element('[data-csv="rows"]');
-    const canvas = root.querySelector<HTMLCanvasElement>('[data-csv="chart"]');
-    if (!canvas) throw new Error("Missing CSV chart");
-    this.canvas = canvas;
+    this.zeroState = this.element('[data-csv="zero"]');
+    this.zeroButton = this.element('[data-csv="zero-button"]') as HTMLButtonElement;
+    this.clearZeroButton = this.element('[data-csv="clear-zero"]') as HTMLButtonElement;
+    this.zeroButton.addEventListener("click", this.zero);
+    this.clearZeroButton.addEventListener("click", this.clearZero);
+    this.canvases = CSV_INPUTS.map((input) => {
+      const canvas = root.querySelector<HTMLCanvasElement>(`[data-csv="chart-${input}"]`);
+      if (!canvas) throw new Error(`Missing CSV chart for ${input}`);
+      return canvas;
+    });
     this.timing = this.element('[data-csv="timing"]');
     this.observer = new ResizeObserver(() => this.draw());
-    this.observer.observe(this.canvas);
+    for (const canvas of this.canvases) this.observer.observe(canvas);
     button.hidden = true;
     root.hidden = true;
     button.addEventListener("click", this.toggle);
@@ -59,7 +77,27 @@ export class CsvPanel {
     this.controller.abort();
     this.observer.disconnect();
     this.button.removeEventListener("click", this.toggle);
+    this.zeroButton.removeEventListener("click", this.zero);
+    this.clearZeroButton.removeEventListener("click", this.clearZero);
   }
+
+  private readonly zero = (): void => {
+    if (this.calibration) return;
+    const zero = csvRecentZero(this.model.samples);
+    if (!zero) {
+      this.onError("Cannot zero strain gauges: no CSV samples have been received");
+      return;
+    }
+    this.manualZero = zero;
+    if (this.status) this.render(this.status);
+    this.draw();
+  };
+
+  private readonly clearZero = (): void => {
+    this.manualZero = null;
+    if (this.status) this.render(this.status);
+    this.draw();
+  };
 
   private readonly toggle = (): void => {
     this.root.hidden = !this.root.hidden;
@@ -74,8 +112,10 @@ export class CsvPanel {
       }
       const status = await this.api.csvStatus(this.controller.signal);
       if (this.disposed) return;
-      this.render(status);
       if (status.available && status.latest) {
+        const previousCalibration = this.calibration;
+        const active = await this.api.experiment();
+        if (this.disposed) return;
         const service = await this.api.serviceStatus(
           AbortSignal.any([this.controller.signal, AbortSignal.timeout(3_000)]),
         );
@@ -84,15 +124,31 @@ export class CsvPanel {
         if (this.runId !== service.run_id || this.source !== status.latest.source
           || status.rows_received < this.totalRows || cursorSequence(this.cursor) > tail) {
           this.model.clear();
+          this.calibration = null;
+          this.manualZero = null;
+          this.serverTime = null;
           this.cursor = "v1:0";
-          this.draw();
         }
         this.runId = service.run_id;
         this.source = status.latest.source;
         this.totalRows = status.rows_received;
+        if (active && active.run_id !== service.run_id) throw new Error("Experiment and CSV service runs differ; retrying");
+        this.setExperiment(active);
+        this.render(status);
+        let calibrationPages = 0;
+        if (this.calibration) {
+          calibrationPages = await this.readCalibration(service.cursor);
+          if (this.disposed) return;
+          this.render(status);
+          this.draw();
+        } else if (previousCalibration) {
+          this.draw();
+        }
         // Bound each poll to a fixed journal snapshot and a finite number of pages.
-        for (let page = 0; page < 32 && cursorSequence(this.cursor) < tail; page++) {
-          const batch = await this.api.csvSamples(this.cursor, this.source, 1_000, this.controller.signal);
+        for (let page = calibrationPages; page < 32 && cursorSequence(this.cursor) < tail; page++) {
+          const batch = await this.api.csvSamples({
+            after: this.cursor, source: this.source, limit: 1_000, window: { lastMs: 301_000 },
+          }, this.controller.signal);
           if (this.disposed) return;
           const next = cursorSequence(batch.next_cursor);
           if (next <= cursorSequence(this.cursor)) throw new Error("Journal cursor did not advance");
@@ -100,6 +156,8 @@ export class CsvPanel {
           this.cursor = next > tail ? service.cursor : batch.next_cursor;
           this.draw();
         }
+      } else {
+        this.render(status);
       }
       this.lastError = null;
     } catch (error) {
@@ -114,13 +172,57 @@ export class CsvPanel {
     }
   }
 
+  private setExperiment(active: ExperimentInfo | null): void {
+    if (!active) {
+      this.calibration = null;
+      return;
+    }
+    this.manualZero = null;
+    if (!Number.isFinite(active.started_at_ns) || !Number.isFinite(active.elapsed_ns)) {
+      throw new Error("Experiment timing is missing; rebuild and restart LinkHub");
+    }
+    this.experimentElapsed = active.elapsed_ns / 1e9;
+    this.serverTime = { seconds: active.started_at_ns / 1e9 + this.experimentElapsed, at: performance.now() };
+    if (active.id !== this.calibration?.experiment.id) {
+      this.calibration = new CsvCalibration(active);
+      this.calibrationCursor = active.start_cursor;
+    }
+  }
+
+  private async readCalibration(tailCursor: string): Promise<number> {
+    const calibration = this.calibration;
+    if (!calibration || calibration.complete || !this.source) return 0;
+    const tail = cursorSequence(tailCursor);
+    let pages = 0;
+    while (pages < 32 && cursorSequence(this.calibrationCursor) < tail) {
+      const batch = await this.api.csvSamples({
+        after: this.calibrationCursor, source: this.source, limit: 1_000,
+        window: {
+          sinceNs: calibration.experiment.started_at_ns,
+          untilNs: calibration.experiment.started_at_ns + CSV_ZERO_SECONDS * 1e9,
+        },
+      }, this.controller.signal);
+      pages++;
+      if (this.disposed) return pages;
+      const next = cursorSequence(batch.next_cursor);
+      if (next <= cursorSequence(this.calibrationCursor)) throw new Error("Calibration journal cursor did not advance");
+      calibration.append(batch.records.filter((record) => cursorSequence(record.cursor) <= tail));
+      this.calibrationCursor = next > tail ? tailCursor : batch.next_cursor;
+    }
+    calibration.complete = this.experimentElapsed >= CSV_ZERO_SECONDS && cursorSequence(this.calibrationCursor) >= tail;
+    return pages;
+  }
+
   private render(status: CsvStatus): void {
+    this.status = status;
     if (!status.available || !status.latest) {
       this.button.hidden = true;
       this.root.hidden = true;
       this.button.setAttribute("aria-pressed", "false");
       this.rows.replaceChildren();
       this.model.clear();
+      this.calibration = null;
+      this.manualZero = null;
       this.cursor = "v1:0";
       this.source = undefined;
       this.draw();
@@ -139,7 +241,8 @@ export class CsvPanel {
     const table = document.createElement("table");
     const head = document.createElement("thead");
     const heading = document.createElement("tr");
-    for (const name of ["Field", "Latest value"]) {
+    const zeroed = this.calibration ?? this.manualZero;
+    for (const name of zeroed ? ["Field", "Latest raw counts", "Zeroed counts"] : ["Field", "Latest value"]) {
       const cell = document.createElement("th");
       cell.textContent = name;
       heading.append(cell);
@@ -157,7 +260,16 @@ export class CsvPanel {
     const fields = CSV_INPUTS.filter((field) => latest[field] !== null);
     for (const field of fields) {
       const tr = document.createElement("tr");
-      for (const value of [field, String(latest[field])]) {
+      const cells = [field, String(latest[field])];
+      if (this.calibration) {
+        const offset = this.calibration.offsets[field];
+        cells.push(!this.calibration.complete ? "Calibrating"
+          : offset === null ? "No baseline samples" : String(latest[field]! - offset));
+      } else if (this.manualZero) {
+        const offset = this.manualZero.offsets[field];
+        cells.push(offset === null ? "No baseline samples" : String(latest[field]! - offset));
+      }
+      for (const value of cells) {
         const cell = document.createElement("td");
         cell.textContent = value;
         tr.append(cell);
@@ -172,16 +284,47 @@ export class CsvPanel {
     if (this.disposed) return;
     const cutoff = this.cutoff();
     this.model.prune(cutoff);
-    const visible = this.model.samples.filter((sample) => (sample.time ?? sample.receivedTime ?? -Infinity) >= cutoff);
+    const calibration = this.calibration;
+    const samples = calibration
+      ? this.model.samples.filter((sample) => sample.sequence > calibration.startSequence)
+      : this.model.samples;
+    const visible = samples.filter((sample) => (sample.time ?? sample.receivedTime ?? -Infinity) >= cutoff);
     const unavailable = visible.filter((sample) => sample.time === null).length;
     this.timing.textContent = !visible.length
       ? "No CSV samples in the last 5 minutes"
       : `${visible.length} retained samples in the last 5 minutes | Estimated acquisition timing; separate curves per file/clock epoch`
         + (unavailable ? ` | Timing unavailable for ${unavailable} samples (not plotted or averaged)` : "");
-    drawCsvChart(this.canvas, this.model, cutoff);
+    const manual = calibration ? null : this.manualZero;
+    this.zeroButton.hidden = calibration !== null;
+    this.zeroButton.disabled = !this.model.samples.some((sample) => sample.receivedTime !== undefined);
+    this.clearZeroButton.hidden = manual === null;
+    this.zeroState.textContent = manual
+      ? `Manually zeroed from the last 5 seconds received | ${CSV_INPUTS.map((input) =>
+        `${input}: ${manual.counts[input] ? `${manual.counts[input]} samples` : "no baseline samples"}`).join(" | ")}`
+      : !calibration
+      ? "Raw ADC counts | Press Zero gauges to zero each input from the last 5 seconds, or start an experiment to zero from its first 5 seconds"
+      : !calibration.complete
+        ? this.experimentElapsed < CSV_ZERO_SECONDS
+          ? `Zero calibration: ${Math.ceil(CSV_ZERO_SECONDS - this.experimentElapsed)} seconds remaining; keep gauges unloaded`
+          : "Loading first-five-second zero calibration"
+        : `Zero calibrated from the first 5 seconds | ${CSV_INPUTS.map((input) =>
+          `${input}: ${calibration.counts[input] ? `${calibration.counts[input]} samples` : "no baseline samples"}`).join(" | ")}`;
+    const offsets = calibration ? calibration.complete ? calibration.offsets : csvValues(null) : manual?.offsets;
+    const groups = csvSeries(samples, offsets).map((group) => group.filter((point) => point.time >= cutoff));
+    for (const [index, input] of CSV_INPUTS.entries()) {
+      const empty = calibration && !calibration.complete ? `${input}: calibrating zero`
+        : calibration && calibration.offsets[input] === null ? `${input}: no baseline samples in the first 5 seconds`
+          : manual && manual.offsets[input] === null ? `${input}: no baseline samples in the 5 seconds before zeroing`
+            : `${input}: no timed samples to plot`;
+      drawCsvChart(this.canvases[index]!, groups, input, offsets !== undefined, empty);
+    }
   }
 
-  private cutoff(): number { return Date.now() / 1_000 - WINDOW_SECONDS; }
+  private cutoff(): number {
+    const now = this.serverTime
+      ? this.serverTime.seconds + (performance.now() - this.serverTime.at) / 1_000 : Date.now() / 1_000;
+    return now - WINDOW_SECONDS;
+  }
 
   private element(selector: string): HTMLElement {
     const element = this.root.querySelector<HTMLElement>(selector);

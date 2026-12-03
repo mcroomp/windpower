@@ -13,10 +13,15 @@ Do not reintroduce actuator control.
 - `platformio.ini`: pinned ESP32 Arduino platform, LOLIN D32 Pro board, HX711
   dependency, and serial-monitor settings. No automatic upload targets.
 - `include/config.h`: GPIO assignments, timing/buffer limits, and build defaults.
-- `include/hx711_input.h`: two/four-input capture scheduler, input labels/gains,
-  old-conversion discard, and 400 ms channel/gain settling.
+- `include/hx711_input.h`: per-amplifier channel scheduler, input labels/gains,
+  old-conversion discard, and configurable channel/gain settling (400 ms default).
+- `include/runtime_config.h`: validated partial JSON configuration, limits, and
+  canonical serialization (ArduinoJson).
+- `include/time_status.h`: portable clock-status JSON serialization.
 - `include/sample_csv.h`: plain sample record and ordered raw CSV serialization.
-- `test/test_hx711.cpp`: native software tests of switching and CSV behavior.
+- `test/test_hx711.cpp`: native config, switching, settling, CSV, and time tests.
+- `test/check_api.py`: opt-in live bench checks through production HTTP APIs;
+  optionally verifies LinkHub CSV delivery and USB reboot/NVS persistence.
 - `include/local_config.h.example`: template for the ignored local Wi-Fi/CSV
   configuration. Never put real credentials in tracked files.
 - `launch_config.cmd.example`: template for ignored Windows launcher addresses.
@@ -36,33 +41,30 @@ Do not reintroduce actuator control.
 
 ## Execution and invariants
 
-The sampling task on core 1 owns both HX711 objects. It reads signed raw values
-and timestamps samples, then passes plain-data records through a FreeRTOS queue.
-One additional single-element overwrite queue exposes the latest paired raw
-reading independently of CSV delivery and NTP.
-Arduino `loop()` owns web requests, preferences writes, CSV strings, filenames,
-and HTTP uploads. Atomic sample interval and requested/active capture modes
-cross this ownership boundary besides the queues. Do not share mutable Arduino
-strings between tasks. Web handlers must not access the HX711 objects.
+The sampling task on core 1 owns both HX711 objects. It timestamps each ADC
+reading separately and passes plain-data records through a FreeRTOS queue.
+Single-element overwrite queues expose the last reading per amplifier, complete
+configuration requests, and active acquisition status independently of CSV/NTP.
+Arduino `loop()` owns web requests, preferences writes, JSON/CSV strings,
+filenames, and HTTP uploads. Do not share mutable strings between tasks.
+Web handlers must not access the HX711 objects.
 
 Keep the raw CSV columns in `sample_csv.h` and HTTP `filename` query parameter
 in step with `linkhub/csv-map.json`. The receiver owns all calibration and
 post-processing; do not convert counts to force on the ESP32.
-Preserve per-sample input/gain tags across queued mode changes.
-`/set_hx711?mode=2|4` persists a mode request and returns HTTP 202;
-`/hx711` distinguishes requested, active, and last sample modes.
-Two-input mode emits A/B at gain 128; four-input mode alternates A1/B1 at
-gain 64 and A2/B2 at gain 32, settling on every change.
-Each paired record produces two CSV rows with a shared pair-completion time
-and independent `input,raw,gain` fields. The six-column header works in both
-modes. Keep the 300-row batch size even so pairs are never split.
-The configuration helper in `scripts/configure_esp_csv.ps1` depends on the
-`/create_new_csv?url=...` endpoint and the `CSVStorageURL` input on `/`.
-It preserves an unchanged CSV destination and explicitly requests four-input
-capture before the ESP LinkHub launcher starts the receiver.
-`/setSamplingRate` takes an interval in milliseconds, not a frequency.
-NVS keys are `csv_url`, `interval_ms`, and `capture_mode` under
-`rawes-loadcell`.
+Preserve per-sample input/gain tags and config revision across queued changes.
+Each amplifier independently captures its configured channel list; disabling,
+settling, or timing out on one must not suppress the other's readings.
+CSV labels are stable A1/A2 and B1/B2 (primary/secondary on each board).
+Keep the six-column raw schema and 300-row upload batches.
+`GET/PATCH /api/config` validates updates as a whole and persists one `config`
+JSON value under `rawes-loadcell` before publishing a configuration request.
+No-op saves must not write flash or reset acquisition. `/api/status` separates
+requested/adopted/applied revisions. `/api/csv/rotate` is an explicit POST,
+not a save side effect. The setup helper uses this JSON API and preserves
+unmentioned settings. See the README for the wire contract and channel/gain
+constraints. Settling accepts the full uint32 millisecond range, including
+zero, for experiments; retain the 400 ms default/recommendation, not a hard floor.
 
 Do not silently substitute readings on timeouts, claim upload success for
 non-2xx responses, weaken validation, or assume the inherited calibration fits

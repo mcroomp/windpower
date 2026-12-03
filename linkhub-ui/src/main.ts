@@ -289,7 +289,7 @@ const swashPanel = new SwashPanel(required<HTMLElement>("#swash-panel"), passive
 }, () => terminal.compassActive);
 const yawToggle = required<HTMLButtonElement>("#yaw-toggle");
 const yawModel = new YawModel();
-const yawPanel = new YawPanel(required<HTMLElement>("#yaw-panel"), yawModel);
+const yawPanel = new YawPanel(required<HTMLElement>("#yaw-panel"), yawModel, api, write);
 const yawRecorder = new YawRecorder(api, yawModel, (error) => {
   write(`Yaw chart: ${error.message}`, "error");
 });

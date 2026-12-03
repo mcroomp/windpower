@@ -64,6 +64,13 @@ export interface CommandOptions {
   targetComponent?: number;
 }
 
+export interface CsvReadOptions {
+  after: string;
+  source: string;
+  limit?: number;
+  window: { lastMs: number } | { sinceNs: number; untilNs: number };
+}
+
 export function formatMavResult(result: MavEnum<MavResult>): string {
   return enumName(result) ?? "unknown MAV_RESULT";
 }
@@ -168,8 +175,15 @@ export class LinkHubApi {
     return this.request("GET", `/v1/camera/${encodeURIComponent(stream)}/preview`, undefined, AbortSignal.timeout(3_000));
   }
 
-  csvSamples(after: string, source: string, limit = 1_000, signal?: AbortSignal): Promise<DiagnosticBatch> {
-    const query = new URLSearchParams({ after, source, event: "csv.sample", limit: String(limit), last_ms: "301000" });
+  csvSamples(options: CsvReadOptions, signal?: AbortSignal): Promise<DiagnosticBatch> {
+    const query = new URLSearchParams({
+      after: options.after, source: options.source, event: "csv.sample", limit: String(options.limit ?? 1_000),
+    });
+    if ("lastMs" in options.window) query.set("last_ms", String(options.window.lastMs));
+    else {
+      query.set("since_ns", String(options.window.sinceNs));
+      query.set("until_ns", String(options.window.untilNs));
+    }
     const timeout = AbortSignal.timeout(3_000);
     return this.request(
       "GET", `/v1/diagnostics/events?${query}`, undefined,

@@ -137,6 +137,28 @@ describe("YawModel", () => {
     expect(model.servo.t[0]).toBeCloseTo(model.att.t[0] as number, 4);
   });
 
+  it("preserves individual receipt times and bursts regardless of browser batch boundaries", () => {
+    const arrivals = [0, 0.012, 0.019, 0.07, 0.07, 0.071, 0.12];
+    const records = arrivals.flatMap((time) => [
+      pid(time, { P: 0.1 }),
+      record("RPM", { rpm1: 100 }, time),
+      record("ESC_TELEMETRY_9_TO_12", { current: [200] }, time),
+    ]);
+    const singleBatch = new YawModel();
+    singleBatch.ingest(records);
+    const multipleBatches = new YawModel();
+    multipleBatches.ingest(records.slice(0, 9));
+    const originalTimes = [...multipleBatches.pid.t];
+    multipleBatches.ingest(records.slice(9));
+    expect(multipleBatches.pid.t.slice(0, 3)).toEqual(originalTimes);
+    for (const name of ["pid", "rpm", "esc"] as const) {
+      expect(multipleBatches[name].t).toEqual(singleBatch[name].t);
+      singleBatch[name].t.forEach((time, index) => {
+        expect(time).toBeCloseTo(arrivals[index]!, 9);
+      });
+    }
+  });
+
   it("records arm, mode and important text events and ignores repeats", () => {
     const model = new YawModel();
     model.ingest([

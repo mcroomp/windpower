@@ -8,6 +8,8 @@ import type { CameraStatus, DiagnosticBatch, ExperimentInfo, LinkHubStatus, Mess
 const INFO: ExperimentInfo = {
   id: "e1", name: "Spin", description: "", run_id: "r1", started_at_ns: 0, start_cursor: "v1:1", directory: "x",
   telemetry_profile: "wifi",
+  elapsed_ns: 0,
+  clock_sync: { state: "synchronized", server: "ntp.test:123", offset_ns: 440_000_000, round_trip_ns: 20_000_000, stratum: 2, synchronized_at_ns: 0 },
   snapshot: {
     state: "complete", error: null, parameter_count: 900, completed_at_ns: 1,
     scripts: [{ name: "rawes.lua", bytes: 10, sha256: "ab" }],
@@ -20,6 +22,7 @@ function withSnapshot(state: ExperimentInfo["snapshot"]["state"], error: string 
 
 function cameraStatus(devices: string[] = [], chunks = 0): CameraStatus {
   return {
+    now_ns: Date.now() * 1e6,
     url: null, reason: null, qr_svg: null, experiment_id: INFO.id,
     phones: devices.map((stream) => ({
       stream, label: stream, recording: INFO.id, capture: null, last_seen_ns: Date.now() * 1e6,
@@ -297,6 +300,60 @@ describe("experiment controller", () => {
     api.experiment.mockResolvedValue(INFO);
     await expect(controller.requireActive("arm")).resolves.toBeUndefined();
     expect(controller.active?.snapshot.state).toBe("complete");
+  });
+
+  it("records and stops on failed NTP sync but locks arm and motor actions", async () => {
+    const { api, controller, write } = setup([]);
+    const failed: ExperimentInfo = { ...INFO, clock_sync: { state: "failed", error: "NTP query timed out" } };
+    api.startExperiment.mockResolvedValue(failed);
+    api.experiment.mockResolvedValue(failed);
+    await controller.start("Spin", "");
+    await controller.refresh();
+    expect(controller.running).toBe(true);
+    expect(controller.controlsReady).toBe(false);
+    expect(controller.motorLeaseExperimentId).toBeNull();
+    await expect(controller.requireActive("arm")).rejects.toThrow("NTP query timed out");
+    await expect(controller.requireActive("motor start")).rejects.toThrow("NTP synchronization failed");
+    await controller.mark("clock unavailable");
+    await controller.refresh();
+    expect(write.mock.calls.filter(([text]) => String(text).includes("NTP synchronization failed"))).toHaveLength(1);
+    await controller.stop();
+    expect(api.stopExperiment).toHaveBeenCalledOnce();
+  });
+
+  it("does not apply an accuracy threshold to a successful NTP exchange", async () => {
+    const { api, controller } = setup([]);
+    api.experiment.mockResolvedValue({
+      ...INFO,
+      clock_sync: { ...INFO.clock_sync, state: "synchronized", server: "ntp.test:123",
+        offset_ns: 60_000_000_000, round_trip_ns: 2_000_000_000, stratum: 15, synchronized_at_ns: 0 },
+    });
+    await controller.refresh();
+    await expect(controller.requireActive("arm")).resolves.toBeUndefined();
+    expect(controller.controlsReady).toBe(true);
+    expect(controller.motorLeaseExperimentId).toBe(INFO.id);
+  });
+
+  it("uses server elapsed time plus a monotonic timer, not the browser wall clock", async () => {
+    const { api, controller, advance } = setup([]);
+    api.experiment.mockResolvedValue({ ...INFO, started_at_ns: 99_000_000_000, elapsed_ns: 10_000_000_000 });
+    await controller.refresh();
+    expect(controller.elapsedMilliseconds).toBe(10_000);
+    advance(3_000);
+    expect(controller.elapsedMilliseconds).toBe(13_000);
+  });
+
+  it("checks video freshness against LinkHub time when the browser clock is wrong", async () => {
+    const { api, controller } = setup([]);
+    const camera = cameraStatus(["phone"], 2);
+    camera.now_ns += 60_000_000_000;
+    camera.videos[0]!.updated_at_ns = camera.now_ns;
+    api.cameraStatus.mockResolvedValue(camera);
+    await controller.refresh();
+    await expect(controller.requireActive("arm")).resolves.toBeUndefined();
+    camera.videos[0]!.updated_at_ns -= 11_000_000_000;
+    await expect(controller.requireActive("arm")).rejects.toThrow("waiting for live video saved to disk");
+    expect(controller.controlsReady).toBe(false);
   });
 
   it("refuses to run when the snapshot fails and can still stop", async () => {

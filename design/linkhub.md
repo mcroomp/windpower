@@ -281,6 +281,17 @@ projection accepts an explicit `after` cursor and returns:
 - `next_cursor`, the last journal position scanned even when no record matched;
 - `next_clock`, the LinkHub simulation-clock snapshot at that cursor.
 
+For received MAVLink frames, `ingest_time_ns` (exposed as
+`received_time_ns` by decoded-message reads) is captured per frame immediately
+after the frame reader returns, before the receive queue and journal processing.
+It is not the browser poll time or the journal flush time. Other records are
+stamped when submitted to the journal. Sequence numbers define journal order;
+timestamps can be out of order across producers or after a wall-clock step.
+Transport, driver and frame-reader buffering can still delay receipt relative
+to vehicle generation. The yaw chart preserves these receipt times for
+timestamp-less PID, RPM and ESC messages without fitting evenly spaced times;
+vehicle-stamped streams retain their vehicle-clock alignment.
+
 The projection-specific filter surface is:
 
 - `GET /v1/records`: `after`, `classes`, `source`, `event`, `level`,
@@ -356,15 +367,55 @@ protect.
 ### Experiments
 
 `linkhub/src/experiment.rs` owns at most one active experiment per service.
-`POST /v1/experiment/start` creates the experiment directory
+`POST /v1/experiment/start` first synchronizes LinkHub's application-local UTC
+clock, then creates the experiment directory
 `<data-dir>/experiments/<UTC>_<name-slug>_<id8>/` and writes
 `experiment.txt` there with the entered name and description, the UTC start
 time, the experiment ID, the run ID and the client's optional
 `telemetry_profile` (the UI sends its active profile). It then records the
 journal cursor and journals an `experiment.started` diagnostic marker. If the
 directory or text file cannot be created, start fails and no experiment
-begins. The returned experiment includes `directory`, `telemetry_profile` and
-`snapshot`.
+begins. The returned experiment includes `directory`, `telemetry_profile`,
+`snapshot`, `clock_sync` and monotonic `elapsed_ns`.
+
+#### Experiment clock
+
+`linkhub/src/clock.rs` queries three NTP pool servers concurrently using
+`sntpc` and its Tokio adapter. Each DNS lookup and UDP exchange together have
+a four-second timeout. The lowest-round-trip valid response establishes a UTC
+anchor advanced with Rust `Instant`; Windows/Linux system time is never set.
+The request's own timestamps also use a monotonic anchor, so an operating-system
+clock adjustment during the exchange does not corrupt its offset calculation.
+The host calendar must be approximately correct for NTP-era reconstruction.
+
+Synchronization succeeds on a valid response from a synchronized server; there
+is **no offset, round-trip or uncertainty acceptance threshold**. This is
+ordinary unauthenticated Internet NTP, not a guarantee of absolute accuracy.
+A successful sample younger than 60 seconds is reused on another start to avoid
+excessively polling public servers. Older samples require a new exchange.
+There is no periodic re-anchoring during an experiment.
+
+`clock_sync.state` is `synchronized` (with server address, `offset_ns`,
+`round_trip_ns`, stratum and `synchronized_at_ns`) or `failed` (with error).
+This status is included in `experiment.txt`, the `experiment.started` marker,
+the active API response, and the saved experiment header. A failed attempt
+still starts recording, emits a warning, and leaves browser/CLI arming and
+motor starts locked through the same shared prerequisite checks as snapshots
+and video. Marking and stopping remain available. A previous successful anchor
+can continue as holdover after failure, but never makes the new attempt report
+success. Before the first success, timestamps use the host system clock and
+must not be treated as NTP-synchronized.
+
+The shared per-journal clock supplies host ingest timestamps, immediate MAVLink
+receive capture, CSV receive time and local experiment/link/motor/transfer
+metadata. Device/source timestamps are preserved. Previously written records
+are not retimed; anchoring between experiments can move UTC backwards, so the
+journal sequence remains the canonical ordering. The UI displays server elapsed
+time advanced by a monotonic timer rather than subtracting the browser clock.
+Camera status includes `now_ns` so video freshness checks use the same clock as
+server upload timestamps.
+
+#### Vehicle snapshot
 
 Start then captures the vehicle configuration in the background:
 `AUTOPILOT_VERSION`, the full parameter table via MAVFTP
@@ -399,7 +450,8 @@ MAVLink rx/tx records and diagnostics. LinkHub writes a `.partial` file first
 and then renames it, so a crash cannot leave a truncated file under the final
 name. The file shape is
 `{schema_version: 1, experiment: {id, name, description, run_id, started_at_ns,
-stopped_at_ns, start_cursor, end_cursor, snapshot, telemetry_profile},
+stopped_at_ns, start_cursor, end_cursor, snapshot, telemetry_profile, clock_sync,
+elapsed_ns},
 records: [...], record_count}`, where `snapshot` is its status at stop, and
 each record uses the same JSON encoding as `GET /v1/mavlink/messages`.
 Experiment state lives in memory: restarting the service drops an active

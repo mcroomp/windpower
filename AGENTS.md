@@ -232,6 +232,8 @@ still verified. See `design/sitl_testing.md` for the list.
 
 ## Workflow Rules
 
+- In user-facing explanations, always spell out "milliseconds" and
+  "microseconds"; do not abbreviate them as "ms", "us", or "µs".
 - Do not add `Co-authored-by` trailers or co-author attribution comments to
   commit messages, pull request descriptions, or pull request comments.
 - **Critical — do not bypass broken tooling.** If a required build, test runner,

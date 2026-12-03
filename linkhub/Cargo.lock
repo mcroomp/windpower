@@ -1109,6 +1109,8 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2",
+ "sntpc",
+ "sntpc-net-tokio",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1978,6 +1980,25 @@ name = "smallvec"
 version = "1.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e"
+
+[[package]]
+name = "sntpc"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "294278b134cd7d06d7f22eca970aebe38707864c080f66547f9ad26327534af3"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
+name = "sntpc-net-tokio"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d144774d41903891f67f9cbe7ebe93f5a8b72e5742c77ab0465b45a2d8edf34d"
+dependencies = [
+ "sntpc",
+ "tokio",
+]
 
 [[package]]
 name = "socket2"

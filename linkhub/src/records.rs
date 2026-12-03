@@ -207,6 +207,7 @@ impl JournalRecord {
     #[must_use]
     pub fn new(
         sequence: u64,
+        ingest_time_ns: u64,
         correlation_id: Option<Uuid>,
         sim_clock: SimClock,
         payload: RecordPayload,
@@ -214,7 +215,7 @@ impl JournalRecord {
         Self {
             schema_version: SCHEMA_VERSION,
             sequence,
-            ingest_time_ns: wall_time_ns(),
+            ingest_time_ns,
             correlation_id,
             sim_clock,
             payload,

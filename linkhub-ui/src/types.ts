@@ -84,6 +84,10 @@ export interface ExperimentInfo {
   description: string;
   run_id: string;
   started_at_ns: number;
+  elapsed_ns: number;
+  clock_sync:
+    | { state: "synchronized"; server: string; offset_ns: number; round_trip_ns: number; stratum: number; synchronized_at_ns: number }
+    | { state: "failed"; error: string };
   start_cursor: string;
   directory: string;
   /** The UI telemetry profile when the experiment started. */
@@ -118,6 +122,7 @@ export interface CameraPhone {
 }
 
 export interface CameraStatus {
+  now_ns: number;
   /** HTTPS camera-page URL for phones; null when unavailable (see `reason`). */
   url: string | null;
   reason: string | null;

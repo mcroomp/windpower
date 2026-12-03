@@ -31,7 +31,7 @@ function setup() {
   const dialog = Object.assign(new Element(), { querySelector: element });
   vi.stubGlobal("document", { createElement: (tag: string) => tag === "dialog" ? dialog : new Element() });
   const status: CameraStatus = {
-    url: null, reason: null, qr_svg: null, experiment_id: null, videos: [],
+    url: null, reason: null, qr_svg: null, experiment_id: null, videos: [], now_ns: 0,
     phones: [{
       stream: "phone-1", label: "Tripod", recording: null, last_seen_ns: 0,
       capture: { width: 1280, height: 720, frame_rate: 59.94 },

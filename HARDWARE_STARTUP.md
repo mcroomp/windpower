@@ -37,6 +37,335 @@ Summarised from the investigations below:
 
 ## Historical investigations
 
+### 2026-12-02 experiment parameter snapshot timeout and successful retest
+
+- The `sweep collective` experiment in LinkHub run
+  `8eb0cc1d-964e-4720-b82e-008692506811` failed with
+  `download @PARAM/param.pck?withdefaults=1: MAVLink operation timed out`.
+  The canonical journal showed four identical `ResetSessions` requests and
+  no FTP replies after experiment start; file open was never reached.
+  Normal telemetry and `AUTOPILOT_VERSION` replies continued.
+- After stopping the service, calibration auto-discovery found SiK on COM6
+  at 57600 baud. Independent read-only pymavlink probes over DroneBridge TCP
+  then received reset, directory-list and packed-file-open replies, including
+  with LinkHub's source component and the original reset sequence. The
+  unchanged LinkHub binary downloaded the complete packed file successfully.
+  Recovery therefore preceded the operator's subsequent SiK disconnection;
+  these observations do not establish which interaction caused or cleared
+  the original failure.
+- With the operator confirming SiK unplugged, two full start-experiment
+  snapshots over DroneBridge completed, each capturing 1087 parameters and
+  both Lua scripts with CRC verification. The second explicitly applied the
+  browser's Wi-Fi message-rate profile and completed its snapshot in about
+  4.3 seconds. Original message intervals were restored afterwards.
+- No transfer-code change, parameter write, reboot, script upload, arming or
+  motor command was made. Temporary LinkHub services were stopped gracefully.
+  Retest journals and snapshot artifacts are retained in
+  `simulation/logs/parameter_snapshot_probe_20261202/`. Missing FTP replies
+  remain an unlocalized intermittent failure, not a confirmed decoder or
+  timeout-setting defect.
+
+### 2026-12-02 ESP32 configuration API deployment and bench checks
+
+- USB-flashed the configuration/time API firmware at 115200 baud without a
+  new flash backup, as requested. esptool identified the ESP32 and verified all
+  written-image hashes before resetting it into the application.
+- Live checks passed for rejected transactional updates, no-op saves, disabled
+  amplifiers, zero/full-uint32 settling values, four-input alternation with
+  correct labels/gains, and independent acquisition while the other amplifier
+  settled. Short-delay tests checked functionality, not settled ADC accuracy.
+- An isolated production LinkHub receiver, with no flight-controller connection,
+  accepted 900 CSV rows including all four inputs. Verified row metadata,
+  UTC epoch versus fixed UTC+1 display time, explicit rotation/partial flush,
+  clean USB reboot, Wi-Fi reconnect, and complete NVS configuration persistence.
+- The ESP synchronized through SNTP. Its measured clock was approximately
+  405 ms ahead of the Windows host, with about 14 ms half-round-trip network
+  uncertainty; this does not establish either clock's absolute UTC error.
+- Restored the post-flash baseline: primary input on each amplifier at gain
+  128, 100 ms sample interval, 400 ms settling, and no CSV destination. Stopped
+  the temporary receiver. Raw delivery/journal, boot, clock, and test evidence
+  is under `simulation/logs/loadcell_config_api_20261202/`.
+  Current API and bench-test usage belong to
+  [loadcell/README.md](loadcell/README.md#configuration-and-csv).
+
+### 2026-11-25 ESP CSV launcher configuration failure
+
+- The ESP launcher failed with HTTP 503, "Cannot flush old CSV; destination
+  unchanged." The correct destination was already saved, but the helper
+  unconditionally requested a new file before starting its LinkHub receiver.
+  Flushing the pending file therefore prevented the receiver from starting.
+- Made configuration idempotent for an unchanged destination and explicitly
+  selected/verified four-input capture. Re-ran the original PowerShell command
+  against the ESP: it succeeded, preserved the existing CSV filename and pending
+  data, and left requested mode 4. Six focused launcher/configuration tests passed.
+  Current launcher behavior belongs to
+  [linkhub/README.md](linkhub/README.md#generic-csv-ingestion).
+
+### 2026-11-25 ESP32 two/four-input capture deployment
+
+- Built and USB-uploaded the two/four-input firmware to the same backed-up
+  ESP32 at 115200 baud. esptool verified the written-image hashes.
+- Live checks confirmed A/B raw readings at gain 128 in two-input mode, and
+  repeated A1/B1 (gain 64), A2/B2 (gain 32) alternation in four-input mode.
+  Switched 2 -> 4 -> 2 -> 4, verified invalid/missing modes return HTTP 400
+  without changing configuration, and checked NTP synchronization.
+- Reset over USB and confirmed four-input mode persisted and all four input
+  labels returned fresh signed readings. Left the device in four-input mode.
+  Evidence: `simulation/logs/loadcell_two_four_20261125/live_checks.log`.
+- Native acquisition/CSV tests and all eight targeted LinkHub CSV-ingestion
+  tests passed. The CSV schema is one labeled raw reading per row, shared by
+  both modes; current protocol belongs to
+  [loadcell/README.md](loadcell/README.md#configuration-and-csv).
+- The CSV destination was unset and was not changed. Actual HTTP CSV delivery
+  and physical load-cell calibration were not tested. A running receiver needs
+  the updated mapping before CSV uploads are configured.
+
+### 2026-11-25 ESP32 load-cell firmware USB deployment
+
+- After the verified full-flash backup below, reconfirmed the same ESP32 chip
+  identity through the USB serial bridge and built the sensor-only firmware.
+  Network and OTA credentials were kept in the Git-ignored local header.
+- Uploaded bootloader, partition table, OTA boot selection data, and application
+  with PlatformIO at 115200 baud. esptool verified the written-image hashes.
+  This was an application deployment, not a whole-chip erase or an eFuse write.
+- Reset and captured startup. The sensor application booted and joined Wi-Fi.
+  Its port-88 configuration page returned HTTP 200; the port-80 OTA page returned
+  HTTP 401 without credentials and HTTP 200 with the locally configured password.
+  No OTA firmware upload was performed.
+- CSV destination remained unset for subsequent programmatic configuration.
+  CSV delivery and physical load-cell calibration were not validated by these
+  startup/HTTP checks. Startup and HTTP-check output are saved under
+  `simulation/logs/loadcell_deploy_20261125/`.
+
+### 2026-11-25 ESP32 load-cell firmware USB backup
+
+- Identified the connected USB serial device as a CH340 bridge and confirmed
+  ESP32-D0WD-V3 silicon with 16 MB SPI flash using esptool 5.1.0.
+  Do not infer this board's flash capacity from the PlatformIO board default.
+- A 460800-baud full-flash read aborted with "Serial data stream stopped:
+  Possible serial noise or corruption." This was a transfer failure, not a
+  flash write; the failed attempt was not accepted as a backup.
+- Retried at 115200 baud. All 16,777,216 bytes were read in 1565.1 seconds;
+  device-side digest verification matched the complete image. Independently
+  checked the persisted size and SHA-256 against the saved manifest.
+- Private dump, manifest, and tool log remain in Git-ignored
+  `loadcell/backups/esp32-20261125T142542978053Z/`. No application flash, erase,
+  eFuse writes, or restore test was performed. The device was left in its
+  bootloader; resuming the old firmware requires EN/RESET or reconnecting USB.
+- esptool buffered this read in RAM before writing the dump, so file growth
+  could not indicate progress. The utility now relays unbuffered progress at
+  5% thresholds for subsequent runs. Current backup usage belongs to
+  [loadcell/README.md](loadcell/README.md#back-up-the-existing-board-over-usb).
+
+### 2026-11-25 USB experiment console and DataFlash progress
+
+- Ran two Start-to-Stop cycles on the test Pixhawk over native USB, without
+  arming or connecting the bench motor. One browser terminal showed startup,
+  camera status (no cameras connected), a saved snapshot of 1,074 parameters
+  and `rawes.lua`, and the experiment save.
+- With disarmed logging off, the first cycle reported no new logs. For the
+  second cycle, briefly enabled `LOG_DISARMED` after the snapshot, then restored
+  and verified its original value of `0`. The terminal showed 22%, 40%, and 73%
+  progress, then completion. The saved `onboard-28.BIN` was 467,934 bytes,
+  matching its manifest in `simulation/logs/usb_console_cycle/`.
+
+### 2026-11-25 bench motor lease expired during experiment
+
+- In experiment `f6e9cd32-aa00-44b4-8514-9fda4ff74d1a` (`test test`),
+  LinkHub logged `motor.stop_requested` with `reason=command_expired`
+  twice: 12:51:54 and 12:52:16 local time. The last commanded speeds were
+  39% and 31%, respectively. Both controlled ramps reached
+  `motor.stopped`. Bluetooth disconnected later, at 12:52:40.
+- The shared browser terminal contained camera-status and
+  experiment-status timeout messages. A failed verification can cause the
+  browser to stop renewing the 2-second motor lease, but the journal does
+  not record unchanged renewals or why the browser stopped sending them.
+  The cause of the missed renewals was not confirmed.
+
+### 2026-11-25 Pixhawk 6C battery voltage over DroneBridge
+
+- LinkHub was receiving heartbeats but neither `BATTERY_STATUS` nor
+  `SYS_STATUS`. Live reads showed `BATT_MONITOR=0` and `BATT2_MONITOR=0`;
+  requesting a message rate alone could not enable the sensor.
+- With the Holybro analog module confirmed on POWER1, set `BATT_MONITOR=3`
+  (voltage only) and rebooted while disarmed with the bench motor stopped.
+  After reboot, read back `BATT_MONITOR=3`, `BATT_VOLT_PIN=8`, and the existing
+  `BATT_VOLT_MULT=18.18`. The analog pin and scale were not changed.
+- LinkHub run `b1c2fddd-ee74-48a3-a996-53e93e522bc3` received primary
+  `BATTERY_STATUS` reports of 16.377, 16.493, and 16.546 V after reboot.
+  These are reported values, not a multimeter calibration.
+
+### 2026-11-25 parameter snapshot timeout through DroneBridge TCP
+
+- The experiment snapshot in run `069d571e-98c1-466d-b7e8-5dcdca37ff02`
+  failed downloading `@PARAM/param.pck?withdefaults=1`. The canonical journal
+  showed repeated MAVFTP `ResetSessions` requests without any FTP replies;
+  the file-open stage was never reached. A read-only `/APM/scripts` directory
+  listing reproduced the timeout. Vehicle heartbeats and ordinary telemetry
+  remained healthy, and `AUTOPILOT_VERSION` advertised FTP support.
+- GCS-facing `RADIO_STATUS.txbuf` was zero. The checked ArduPilot FTP reply
+  implementation suppresses replies for a recent radio-buffer report below
+  its threshold, but this does not prove the controller received the same
+  report. As in the October investigation below, do not inject fabricated
+  radio reports or increase deadlines as an assumed fix.
+- Windows exposed no serial ports, so a same-controller native-USB comparison
+  was unavailable. The precise cause remains unconfirmed. No reboot,
+  parameter write, arming command, or firmware/script deployment was performed.
+- The operator subsequently selected DroneBridge transparent protocol (5).
+  Read-back confirmed that mode with the UART baud unchanged, and LinkHub
+  reconnected to the same TCP endpoint. A fresh directory listing still
+  timed out, with requests but no FTP replies in the journal. Transparent mode
+  alone did not recover FTP; no controller reboot was performed.
+- After the operator connected native USB, enumeration identified the same
+  Pixhawk (`VID:PID=3162:0053`, serial `25001C001651333337363133`). Heartbeat
+  discovery selected COM4 at 115200 baud. An isolated LinkHub run
+  `66378b80-a663-45d2-a28c-e7b5c1838130` also timed out listing `/APM/scripts`;
+  its canonical journal contained FTP requests but no replies. This rules out
+  a failure confined to the TCP transport, but does not prove a particular
+  controller-side cause. Bridge disconnection was not verified. The temporary
+  USB service was stopped gracefully, with no reboot or parameter changes.
+- An independent upstream `pymavlink` probe on the same verified native USB
+  received the autopilot heartbeat from `1/1`, but did not obtain a matching
+  `SYSID_THISMAV` parameter reply within five seconds. Retesting with normal
+  GCS heartbeats and one-second parameter-request retries had the same result.
+  The control check stopped the probe before FTP, so this is not yet an
+  independent FTP-client comparison. USB was closed on both attempts; no
+  reboot, parameter writes, arming, or upload occurred. The retained probe and
+  its usage are documented in [tests/oneoff/README.md](tests/oneoff/README.md).
+- Follow-up canonical-journal queries showed
+  `PARAM_ERROR/MAV_PARAM_ERROR_DOES_NOT_EXIST` for `SYSID_THISMAV`. The probe
+  had used an obsolete parameter name: this firmware exposes `MAV_SYSID`,
+  which a normal LinkHub parameter read returned as 1. The initial Python
+  control failures were therefore a probe mistake, not evidence of a broken
+  USB parameter service. The retained probe and its usage were corrected.
+- After the operator rebooted the controller, the corrected upstream
+  `pymavlink.mavftp.MAVFTP` probe obtained normal parameter replies, but its
+  ResetSessions and ListDirectory requests still received no FTP replies.
+  Firmware reported Copter 4.7.1 with FTP capability, and `BRD_OPTIONS=1`
+  did not set the FTP-disable flag. No FTP-disabled or thread-initialization
+  warning was observed. The upstream generic `Fail` was its local initial
+  return value after the idle timeout, not a received remote NACK.
+- Direct pyserial tests bypassed both the upstream connection wrapper and FTP
+  client. Sixty requests across trimmed MAVLink 2, full-length MAVLink 2, and
+  MAVLink 1 received no FTP responses on COM4. Source component 191 was used
+  to distinguish the USB client from LinkHub's FTP identity. The hand-encoded
+  frame shapes and checksums passed upstream-decoder unit tests.
+- A paired test sent requests only on USB and simultaneously observed the
+  DroneBridge TCP stream without sending anything on TCP. Normal telemetry
+  arrived on both, but FTP replies arrived on neither. ArduPilot's FTP source
+  records the request channel in the reply and sends on that channel; this
+  experiment did not support simple reply misrouting between the two links.
+  An initial TCP decoder bad-prefix report occurred when joining the ongoing
+  byte stream; subsequent telemetry decoded normally.
+- The other positively identified native USB interface, COM5, also passed
+  normal parameter reads and received no FTP responses using upstream
+  pymavlink with component 191. All diagnostic connections were closed.
+  The shared controller-side FTP failure remains unlocalized; the bridge
+  remained physically connected throughout these post-reboot tests. No
+  parameters, modes, firmware, or remote files were changed.
+- The operator then connected a different, USB-only controller. Fresh
+  enumeration identified COM7/COM8 with native USB `VID:PID=3162:0053`,
+  serial `160031001751343131363538`. The unchanged upstream pymavlink probe
+  on COM7 with source component 191 succeeded: ResetSessions was acknowledged
+  and `/APM/scripts` listing completed, returning `rawes.lua` at 81578 bytes.
+  All three FTP requests received replies addressed to `255/191`. This board
+  also reported Copter 4.7.1, FTP capability, and `BRD_OPTIONS=1`.
+  USB was closed cleanly; no parameters, modes, or remote files were changed.
+  This validates the Python client and limits the unresolved failure to the
+  original controller/connected-bridge setup. It does not yet distinguish an
+  original-board fault from an effect of its other active link.
+- Captured that USB-only controller's hardware identity and complete live
+  parameter set with defaults in
+  `simulation/logs/hardware_snapshot_20261125T105448Z/`. Its boot banner
+  identified `Pixhawk6C-bdshot`, ArduCopter 4.7.1 (`dbe79216`), and ChibiOS
+  `d103983f`; `AUTOPILOT_VERSION.board_version` was `0x00380000`. Upstream
+  FTP reported 12888 expected bytes but reached EOF at 12337; the packed
+  header and decoder independently agreed on all 1074 parameters and
+  defaults, and the saved packed, JSON, and `.param` outputs were checked
+  for consistent counts and names. The USB connection was closed.
+- A later direct Python connection to DroneBridge at `192.168.9.143:5760`
+  received an autopilot heartbeat and a successful `MAV_SYSID` parameter read.
+  `AUTOPILOT_VERSION.uid2` did not match the captured USB-only board, so this
+  was not the same controller. Upstream pymavlink sent ResetSessions and
+  ListDirectory from `255/191` but received no FTP replies; its local generic
+  failure is not a remote NACK. The connection reported five decoder errors
+  and also decoded normal telemetry. Python closed TCP after the test. The
+  network-connected controller was not otherwise uniquely identified.
+- A follow-up Python test over that TCP connection issued read-only
+  `MAV_CMD_REQUEST_MESSAGE` requests for `AUTOPILOT_VERSION` and `SYS_STATUS`,
+  `MAV_CMD_GET_MESSAGE_INTERVAL` for heartbeat, and
+  `MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES`. All four returned
+  `MAV_RESULT_ACCEPTED` ACKs from `1/1` addressed to `255/191`; the requested
+  message types were also observed. `SYS_STATUS` can be streamed independently,
+  so observing it is not proof that that particular request generated it.
+  The reported heartbeat interval was 1000000 microseconds. The vehicle
+  heartbeat indicated disarmed, and Python closed TCP after the test.
+- Both controllers reported the same flight custom build identifier
+  `dbe79216`. The inspected ArduPilot checkout was exactly the
+  `Copter-4.7.1` tag at commit `dbe792162d06cab66c3475fd5556bf7a120f119e`;
+  no checkout change was needed.
+- That source sends ordinary command ACKs on their incoming channel. FTP
+  similarly records the request channel and normally sends replies on that
+  channel, addressed to the request's system/component. Its duplicate-response
+  cache, however, compares system, component, session and sequence but not
+  channel or requested opcode, and retransmits the cached reply on its
+  original channel. This is a potential cross-channel collision for identical
+  client identities and request sequence numbers, not a confirmed explanation
+  of these tests.
+- FTP replies additionally require space for the full FTP payload and a
+  recent radio `txbuf` above 33, or no radio report for over five seconds.
+  Radio status is global across MAVLink channels. A normal FTP session reply
+  retries indefinitely in the single shared FTP worker if it cannot be sent,
+  while ResetSessions attempts its ACK once. This can affect both links, but
+  the observed GCS-side radio reports do not establish that the controller
+  received them or that these conditions occurred.
+- A controlled simultaneous Python comparison verified matching nonzero
+  `AUTOPILOT_VERSION.uid2` on native USB and DroneBridge TCP. Both links read
+  `MAV_SYSID=1` successfully and reported build `dbe79216`. The USB client
+  used `255/193`, the TCP client `255/194`; each client's heartbeat was
+  observed forwarded to the opposite link. ResetSessions and ListDirectory
+  were each sent five times per link, using the same operation sequence
+  numbers but distinct client identities. Neither link received any FTP
+  messages. Unique identities for these two clients did not restore FTP;
+  other unknown clients cannot be ruled out. Both connections were closed.
+- Further source inspection confirmed that even a short ResetSessions ACK
+  must pass a transmit-space check sized for the maximum FTP payload.
+  ResetSessions itself does not open the filesystem. ArduPilot records
+  received radio buffer reports in DataFlash `RAD.TxBuf` when performance
+  logging is active, and counts per-channel transmit-space failures in
+  `MAV.tf`. Neither measurement was captured from the controller during
+  these failed requests. A read-only USB check reported 380200 bytes free
+  (`MEMINFO`), `BRD_OPTIONS=1`, `LOG_BACKEND_TYPE=1`, performance logging
+  selected in `LOG_BITMASK=180222`, and `LOG_DISARMED=0`. The controller
+  reported disarmed. These readings do not establish worker health or
+  prove radio throttling; no settings were changed.
+- Read-only comparisons on the original controller reproduced the stall
+  outside FTP: `PARAM_REQUEST_LIST` returned zero indexed parameters in
+  15 seconds each on native USB and DroneBridge TCP, while a single
+  `MAV_SYSID` read succeeded on both. In the matching source, the bulk
+  parameter loop and FTP both use the same global `last_txbuf_is_greater(33)`
+  gate; single-parameter replies bypass it. Neither test client saw
+  `RADIO_STATUS` during its window; controller-side radio state was not
+  measured. USB continued to receive `RAWES_DIAG` (`DEBUG_FLOAT_ARRAY`,
+  maximum payload 252 bytes, versus FTP's 254); the Lua send binding checks
+  space for the full payload but does not use the radio gate.
+- The independent DataFlash `LOG_REQUEST_LIST` and `LOG_REQUEST_DATA` path
+  returned an existing log entry and all 90 requested bytes from offset zero
+  over USB. This confirms an onboard log read and its reply path worked, not
+  that the FTP worker or every filesystem path was healthy. The transfer
+  session was ended and no settings or files were changed.
+- The operator confirmed the SiK receiver was physically unplugged during
+  the failed tests and plugged it in before the successful retest. With
+  all three links connected, direct Python probes succeeded sequentially on
+  SiK (COM6 at 57600), native USB, and DroneBridge TCP. Each returned a normal `MAV_SYSID`
+  reply, a MAVFTP ResetSessions ACK and the first `/APM/scripts` listing
+  page (`rawes.lua`, 85215 bytes; `keep_armed.lua`, 1678 bytes), and began
+  streaming indexed parameters in response to `PARAM_REQUEST_LIST`
+  (1068 reported). Full parameter downloads were not tested. No probe saw
+  a GCS-side `RADIO_STATUS` in its window, so the recovery does not
+  establish that adding SiK changed the controller's radio-buffer state.
+  No settings or remote files were changed.
+
 ### 2026-10-28 repeated native-USB Lua uploads with telemetry load
 
 - Live auto-discovery and `serial.tools.list_ports` confirmed native Pixhawk

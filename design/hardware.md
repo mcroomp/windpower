@@ -93,6 +93,31 @@ To validate on hardware: confirm the output mapping and DShot masks against the
 parm file, then check that `watch esc` in `calibrate` shows RPM updating while
 the motor runs.
 
+## Onboard diagnostic logging
+
+The [hardware defaults](../hardware/rawes_hardware_defaults.parm) enable
+high-resolution DataFlash recording to the Pixhawk's SD card: fast attitude,
+rate-controller PID terms and IMU records, alongside the normal logging
+categories. Parameter meanings and masks are documented in
+[copter-heli.parm](../tests/sitl/copter-heli.parm).
+
+This is onboard capture, not increased MAVLink traffic. PID and IMU records
+are requested at loop rate with vehicle-boot timestamps; actual delivered
+rates depend on scheduling and SD-card throughput. Raw sensor-rate logging
+is additionally captured in gyro/accelerometer batches from IMU1, before and
+after filtering, for vibration and filter analysis. IMU1 is a fixed instance,
+not necessarily the active primary after a sensor failover. These are
+alternating windows with gaps, not continuous synchronized raw channels;
+use the sample-start times and rates in the batch headers, not write times.
+Sensor-rate availability depends on the driver.
+
+Apply the hardware defaults and reboot for batch capture to initialize.
+Control-loop rates, filters, MAVLink rates and disarmed-logging policy are
+unchanged. Logs will be larger; check delivered sample rates, complete batches
+and DataFlash dropped-record statistics before timing or spectral analysis.
+LinkHub's experiment log download is described in
+[Experiments](linkhub.md#experiments).
+
 ## Rotor-spin inertia
 
 `I_spin` is derived from blade mass plus the spinning hub shell only when the

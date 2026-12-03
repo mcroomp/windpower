@@ -15,6 +15,31 @@
 #   GSCALAR(gcs_pid_mask, "GCS_PID_MASK", 0) -- default 0 (no PID_TUNING emitted),
 #   bitmask matches the table above.
 
+# Onboard DataFlash logging reference (hardware values live in
+# hardware/rawes_hardware_defaults.parm; these notes do not change SITL):
+#   LOG_BACKEND_TYPE=1 selects SD-card files, not MAVLink log streaming.
+#   LOG_BITMASK bits 0 (Fast Attitude) and 12 (PID) together enable loop-rate
+#   PIDR/PIDP/PIDY/PIDA logging instead of the normal 10 Hz PID logging.
+#   Bit 18 (Fast IMU) enables loop-rate IMU logging; bit 19 (Raw IMU) is separate.
+#   442367 preserves Copter-4.7.1's stock categories (180222), adding bits 0
+#   and 18. Records include vehicle-boot TimeUS; actual rates depend on the
+#   scheduler and storage throughput, not the MAVLink telemetry profile.
+#   LOG_FILE_RATEMAX=0 disables the file backend's streaming-message rate cap.
+#   LOG_DISARMED is independent and is not changed by the hardware log profile.
+#   INS_LOG_BAT_MASK=1 selects IMU1's gyro and accelerometer for ISBH/ISBD
+#   batch records. This is a fixed sensor instance, not automatic primary-IMU
+#   selection if ArduPilot switches sensors.
+#   INS_LOG_BAT_OPT=5 combines bit 0 (sensor-rate capture where the driver
+#   supports it) and bit 2 (both pre- and post-filter capture). Use each ISBH
+#   header's sample rate and sample-start time, not log-write time; pre/post
+#   windows need not have the same rate or occur simultaneously.
+#   INS_LOG_BAT_CNT=1024 sets samples per window (multiple of 32). Batches
+#   alternate between gyro/accel and pre/post filtering and have capture gaps;
+#   they supplement, not replace, continuous fast IMU/PID logging.
+#   Reboot after changing INS_LOG_BAT_MASK or INS_LOG_BAT_CNT.
+# Verified against Copter-4.7.1 ArduCopter/{config.h,defines.h,Copter.cpp,Log.cpp}
+# and libraries/{AP_Logger/AP_Logger.cpp,AP_InertialSensor/BatchSampler.cpp}.
+
 BATT_MONITOR 4.0000
 COMPASS_OFS2_X 5.0000
 COMPASS_OFS2_Y 13.0000

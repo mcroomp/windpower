@@ -1,3 +1,6 @@
+import type { LinkHubApi } from "./api";
+import { niceStep } from "./chart-scale";
+import type { ParameterResult } from "./types";
 import { columnBins, lowerBound, upperBound } from "./yaw-math";
 import {
   computeMetrics,
@@ -38,6 +41,11 @@ const GAP_BREAK_S = 0.3;
 const REDRAW_MS = 33;
 const METRICS_MS = 250;
 const HOVER_TOLERANCE_S = 0.5;
+const PID_GAINS = [
+  { label: "P", name: "ATC_RAT_YAW_P", step: 0.01 },
+  { label: "I", name: "ATC_RAT_YAW_I", step: 0.01 },
+  { label: "D", name: "ATC_RAT_YAW_D", step: 0.001 },
+] as const;
 
 interface Rect { x: number; y: number; w: number; h: number }
 interface View { t0: number; t1: number }
@@ -56,13 +64,6 @@ function fixed(value: number, digits: number): string {
 
 function wrapDegrees(angle: number): number {
   return angle - 360 * Math.round(angle / 360);
-}
-
-function niceStep(span: number, count: number): number {
-  const raw = Math.max(span, 1e-12) / count;
-  const magnitude = 10 ** Math.floor(Math.log10(raw));
-  const normalised = raw / magnitude;
-  return (normalised < 1.5 ? 1 : normalised < 3 ? 2 : normalised < 7 ? 5 : 10) * magnitude;
 }
 
 function ticksFor(range: Range, count = 3): { values: number[]; step: number } {
@@ -216,6 +217,13 @@ export class YawPanel {
   private readonly windowSelect: HTMLSelectElement;
   private readonly metricsEl: HTMLElement;
   private readonly observer: ResizeObserver;
+  private readonly gainStatus: HTMLElement;
+  private readonly gainRefresh: HTMLButtonElement;
+  private readonly gainRows = new Map<string, {
+    value: HTMLElement; minus: HTMLButtonElement; plus: HTMLButtonElement;
+  }>();
+  private readonly gains = new Map<string, number>();
+  private gainBusy = false;
   private frame = 0;
   private lastDraw = 0;
   private lastMetrics = 0;
@@ -230,7 +238,12 @@ export class YawPanel {
   private plotWidth = 1;
   private dirty = true;
 
-  constructor(container: HTMLElement, private readonly model: YawModel) {
+  constructor(
+    container: HTMLElement,
+    private readonly model: YawModel,
+    private readonly api: Pick<LinkHubApi, "getParameters" | "getParameter" | "setParameter">,
+    private readonly write: (message: string, kind?: "info" | "error") => void,
+  ) {
     this.root = container;
     container.replaceChildren();
     const head = document.createElement("div");
@@ -270,8 +283,56 @@ export class YawPanel {
     const note = document.createElement("div");
     note.className = "yaw-note";
     note.textContent = "Dashed = setpoint, solid = measured. PID, RPM and ESC frames carry no vehicle "
-      + "timestamp, so their alignment with attitude is approximate (about 50 ms). Drag while paused to scroll.";
-    container.append(head, this.wrap, note);
+      + "timestamp and use LinkHub's per-frame receipt times, not browser batch times. "
+      + "Transport delay still makes alignment approximate. Drag while paused to scroll.";
+    const body = document.createElement("div");
+    body.className = "yaw-body";
+    const gains = document.createElement("aside");
+    gains.className = "yaw-gains yaw-controls";
+    gains.setAttribute("aria-label", "Yaw rate PID gains");
+    const title = document.createElement("strong");
+    title.textContent = "Yaw rate PID";
+    gains.append(title);
+    for (const gain of PID_GAINS) {
+      const row = document.createElement("div");
+      row.className = "yaw-gain";
+      row.title = `${gain.name} - step ${gain.step}`;
+      const label = document.createElement("span");
+      label.textContent = `${gain.label} gain`;
+      const value = document.createElement("output");
+      value.textContent = "--";
+      value.setAttribute("aria-label", gain.name);
+      const minus = document.createElement("button");
+      const plus = document.createElement("button");
+      for (const [button, direction, text] of [
+        [minus, -1, "-"], [plus, 1, "+"],
+      ] as const) {
+        button.type = "button";
+        button.textContent = text;
+        button.setAttribute("aria-label", `${direction < 0 ? "Decrease" : "Increase"} ${gain.name} by ${gain.step}`);
+        button.addEventListener("click", () => {
+          void this.changeGain(gain.name, direction * gain.step);
+        });
+      }
+      const buttons = document.createElement("div");
+      buttons.className = "yaw-gain-buttons";
+      buttons.append(minus, plus);
+      row.append(label, value, buttons);
+      gains.append(row);
+      this.gainRows.set(gain.name, { value, minus, plus });
+    }
+    this.gainRefresh = document.createElement("button");
+    this.gainRefresh.type = "button";
+    this.gainRefresh.textContent = "Refresh gains";
+    this.gainRefresh.addEventListener("click", () => { void this.refreshGains(); });
+    this.gainStatus = document.createElement("div");
+    this.gainStatus.className = "yaw-gain-status";
+    this.gainStatus.setAttribute("role", "status");
+    this.gainStatus.textContent = "Changes apply immediately.";
+    gains.append(this.gainRefresh, this.gainStatus);
+    body.append(gains, this.wrap);
+    container.append(head, body, note);
+    this.renderGains();
 
     this.canvas.addEventListener("mousemove", (event) => this.onMove(event));
     this.canvas.addEventListener("mouseleave", () => {
@@ -302,12 +363,14 @@ export class YawPanel {
       return;
     }
     this.opened = true;
+    void this.refreshGains();
     this.dirty = true;
     this.frame = requestAnimationFrame((time) => this.tick(time));
   }
 
   close(): void {
     this.opened = false;
+    this.renderGains();
     cancelAnimationFrame(this.frame);
   }
 
@@ -315,6 +378,70 @@ export class YawPanel {
     this.close();
     this.observer.disconnect();
     this.root.replaceChildren();
+  }
+
+  private renderGains(): void {
+    this.gainRefresh.disabled = this.gainBusy || !this.opened;
+    for (const [name, row] of this.gainRows) {
+      const value = this.gains.get(name);
+      row.value.textContent = value === undefined ? "--" : String(Number(value.toPrecision(7)));
+      row.plus.disabled = this.gainBusy || !this.opened || value === undefined;
+      row.minus.disabled = row.plus.disabled || value === 0;
+    }
+  }
+
+  private checkedGain(parameter: ParameterResult | undefined, name: string): number {
+    if (!parameter || parameter.name !== name || !Number.isFinite(parameter.value) || parameter.value < 0) {
+      throw new Error(`Missing or invalid ${name} value`);
+    }
+    return parameter.value;
+  }
+
+  private async gainOperation(action: () => Promise<string>): Promise<void> {
+    if (this.gainBusy || !this.opened) return;
+    this.gainBusy = true;
+    this.gainStatus.textContent = "Reading / updating gains...";
+    this.gainStatus.classList.toggle("error", false);
+    this.renderGains();
+    try {
+      this.gainStatus.textContent = await action();
+    } catch (error) {
+      this.gains.clear();
+      const message = `Yaw PID: ${error instanceof Error ? error.message : String(error)}. Refresh gains before retrying.`;
+      this.gainStatus.textContent = message;
+      this.gainStatus.classList.toggle("error", true);
+      this.write(message, "error");
+    } finally {
+      this.gainBusy = false;
+      this.renderGains();
+    }
+  }
+
+  private refreshGains(): Promise<void> {
+    return this.gainOperation(async () => {
+      this.gains.clear();
+      const parameters = await this.api.getParameters(PID_GAINS.map((gain) => gain.name));
+      for (const { name } of PID_GAINS) {
+        this.gains.set(name, this.checkedGain(parameters.get(name), name));
+      }
+      return "Changes apply immediately. P/I step 0.01; D step 0.001.";
+    });
+  }
+
+  private changeGain(name: string, delta: number): Promise<void> {
+    return this.gainOperation(async () => {
+      const current = this.checkedGain(await this.api.getParameter(name), name);
+      const requested = Number(Math.max(0, current + delta).toPrecision(7));
+      if (!this.opened) throw new Error("Panel closed before parameter write");
+      const actual = this.checkedGain(await this.api.setParameter(name, requested, false), name);
+      this.gains.set(name, actual);
+      if (Math.fround(actual) !== Math.fround(requested)) {
+        throw new Error(`${name} verification mismatch: requested ${requested}, received ${actual}`);
+      }
+      const message = `${name} = ${Number(actual.toPrecision(7))} confirmed`;
+      this.write(message, "info");
+      return message;
+    });
   }
 
   private liveNow(): number {

@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::journal::JournalHandle;
-use crate::records::{DiagnosticEvent, DiagnosticLevel, wall_time_ns};
+use crate::records::{DiagnosticEvent, DiagnosticLevel};
 
 pub const NUS_SERVICE_UUID: &str = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 pub const NUS_RX_UUID: &str = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
@@ -303,7 +303,7 @@ impl MotorEvents {
             source: "linkhub.motor".to_owned(),
             source_instance: "linkhub.motor".to_owned(),
             source_sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
-            source_wall_time_ns: wall_time_ns(),
+            source_wall_time_ns: journal.now_ns(),
             source_monotonic_ns: None,
             sim_time_ns: None,
             sim_time_quality: None,

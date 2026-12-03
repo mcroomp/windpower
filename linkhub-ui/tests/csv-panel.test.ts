@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CsvPanel } from "../src/csv-panel";
-import { CSV_INPUTS, CsvModel, csvSample, csvSeries, type CsvInput, type CsvSample } from "../src/csv-model";
-import type { CsvReading, CsvStatus, DiagnosticBatch, DiagnosticRecord } from "../src/types";
+import type { CsvReadOptions } from "../src/api";
+import { csvAxisRange } from "../src/csv-chart";
+import { CSV_INPUTS, CsvCalibration, CsvModel, csvSample, csvSeries, type CsvInput, type CsvSample } from "../src/csv-model";
+import type { CsvReading, CsvStatus, DiagnosticBatch, DiagnosticRecord, ExperimentInfo } from "../src/types";
 
 class Element extends EventTarget {
   innerHTML = "";
@@ -30,21 +32,33 @@ const populated: CsvStatus = {
     reading,
   ],
 };
+const EXPERIMENT: ExperimentInfo = {
+  id: "experiment-1", run_id: "run-1", name: "Strain", description: "", directory: "experiment",
+  start_cursor: "v1:1", started_at_ns: 10e9, elapsed_ns: 600e9, telemetry_profile: "wifi",
+  snapshot: { state: "complete", error: null, scripts: [], parameter_count: 1, completed_at_ns: 11e9 },
+  clock_sync: { state: "synchronized", server: "test", offset_ns: 0, round_trip_ns: 1, stratum: 2, synchronized_at_ns: 10e9 },
+};
 
 function setup(initial: CsvStatus = empty, canvasWidth = 800) {
   const state = new Element();
   const rows = new Element();
   const timing = new Element();
+  const zero = new Element();
+  const zeroButton = Object.assign(new Element(), { disabled: false });
+  const clearZero = Object.assign(new Element(), { disabled: false });
   const context = {
     strokeStyle: "", lineWidth: 1,
     setTransform: vi.fn(), clearRect: vi.fn(), fillText: vi.fn(), setLineDash: vi.fn(),
     beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), fillRect: vi.fn(),
+    save: vi.fn(), restore: vi.fn(), rect: vi.fn(), clip: vi.fn(),
     measureText: vi.fn((text: string) => ({ width: text.length * 10 })),
   };
   const canvas = Object.assign(new Element(), { clientWidth: canvasWidth, getContext: () => context });
   const elements = new Map([
     ['[data-csv="state"]', state], ['[data-csv="rows"]', rows],
-    ['[data-csv="chart"]', canvas], ['[data-csv="timing"]', timing],
+    ...CSV_INPUTS.map((input): [string, Element] => [`[data-csv="chart-${input}"]`, canvas]),
+    ['[data-csv="timing"]', timing], ['[data-csv="zero"]', zero],
+    ['[data-csv="zero-button"]', zeroButton], ['[data-csv="clear-zero"]', clearZero],
   ]);
   const root = Object.assign(new Element(), {
     querySelector: (selector: string) => elements.get(selector),
@@ -59,18 +73,19 @@ function setup(initial: CsvStatus = empty, canvasWidth = 800) {
     disconnect = vi.fn();
   });
   const api = {
+    experiment: vi.fn<() => Promise<ExperimentInfo | null>>(async () => null),
     csvStatus: vi.fn(async (_signal?: AbortSignal) => initial),
     serviceStatus: vi.fn(async (_signal?: AbortSignal) => ({
       service: "linkhub", api_version: 1, run_id: "run-1", cursor: "v1:0",
     })),
-    csvSamples: vi.fn(async (_after: string, _source: string, _limit?: number, _signal?: AbortSignal): Promise<DiagnosticBatch> =>
+    csvSamples: vi.fn(async (_options: CsvReadOptions, _signal?: AbortSignal): Promise<DiagnosticBatch> =>
       ({ records: [], next_cursor: "v1:0" })),
   };
   const onError = vi.fn();
   const panel = new CsvPanel(
     document.createElement("button"), document.createElement("section"), api, onError,
   );
-  return { panel, api, onError, root, button, state, rows, timing, context };
+  return { panel, api, onError, root, button, state, rows, timing, zero, zeroButton, clearZero, context };
 }
 
 beforeEach(() => {
@@ -83,6 +98,166 @@ afterEach(() => {
 });
 
 describe("CSV pane", () => {
+  it("limits the axis using raw-reading magnitudes and marks clipped readings and means at the edges", async () => {
+    const { panel, api, context } = setup(populated);
+    const records = Array.from({ length: 40 }, (_, index) => event(index + 1, index / 10, {
+      values: { input: "A1", raw: index === 10 ? 1e6 : index === 20 ? -1e6 : 1 },
+    }));
+    api.serviceStatus.mockResolvedValue({
+      service: "linkhub", api_version: 1, run_id: "run-1", cursor: "v1:40",
+    });
+    api.csvSamples.mockResolvedValue({ records, next_cursor: "v1:40" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(context.fillText).toHaveBeenCalledWith("P95: ±1 | 2 clipped", 56, expect.any(Number));
+    const [, top, , height] = context.rect.mock.calls.at(-1)!;
+    const markers = context.fillRect.mock.calls.filter(([, , width]) => width === 4);
+    expect(markers.length).toBeGreaterThan(2);
+    expect(markers.some(([, y]) => y === top)).toBe(true);
+    expect(markers.some(([, y]) => y === top + height - 4)).toBe(true);
+    expect(context.clip).toHaveBeenCalled();
+    expect(context.restore).toHaveBeenCalledTimes(context.save.mock.calls.length);
+    expect(records[10]!.data.fields.values).toEqual({ input: "A1", raw: 1e6 });
+    panel.dispose();
+  });
+
+  it("recovers experiment zeros outside the rolling history and labels channels without a baseline", async () => {
+    vi.setSystemTime(3_600_000);
+    const { panel, api, rows, zero, timing, context } = setup({
+      ...populated,
+      latest: { ...reading, values: { input: "A1", raw: 110 } },
+      recent: [{ ...reading, values: { input: "B1", raw: 900 } }],
+    });
+    api.experiment.mockResolvedValue(EXPERIMENT);
+    api.serviceStatus.mockResolvedValue({
+      service: "linkhub", api_version: 1, run_id: "run-1", cursor: "v1:8",
+    });
+    api.csvSamples.mockImplementation(async ({ window }) => ({
+      records: "sinceNs" in window
+        ? [event(2, 10, { values: { input: "A1", raw: 100 } }), event(3, 14.9, { values: { input: "A1", raw: 104 } })]
+        : [event(7, 608, { values: { input: "A1", raw: 110 } }), event(8, 609, { values: { input: "B1", raw: 900 } })],
+      next_cursor: "v1:8",
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.csvSamples).toHaveBeenCalledWith({
+      after: "v1:1", source: reading.source, limit: 1000, window: { sinceNs: 10e9, untilNs: 15e9 },
+    }, expect.any(AbortSignal));
+    expect(rows.children[0]!.children[1]!.children.map((row) => row.children.map((cell) => cell.textContent)))
+      .toEqual([["A1", "110", "8"], ["B1", "900", "No baseline samples"]]);
+    expect(zero.textContent).toContain("A1: 2 samples");
+    expect(zero.textContent).toContain("B1: no baseline samples");
+    expect(timing.textContent).toContain("2 retained samples");
+    expect(context.fillText).toHaveBeenCalledWith("B1: no baseline samples in the first 5 seconds", expect.any(Number), expect.any(Number));
+    const calls = api.csvSamples.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.csvSamples).toHaveBeenCalledTimes(calls);
+    panel.dispose();
+  });
+
+  it("waits for the full five seconds and resets zero for the next experiment", async () => {
+    const { panel, api, rows, zero, timing } = setup({
+      ...populated, recent: [], latest: { ...reading, values: { input: "A1", raw: 110 } },
+    });
+    api.experiment.mockResolvedValue({ ...EXPERIMENT, elapsed_ns: 2e9 });
+    api.serviceStatus.mockResolvedValue({
+      service: "linkhub", api_version: 1, run_id: "run-1", cursor: "v1:3",
+    });
+    api.csvSamples.mockResolvedValue({
+      records: [event(2, 10, { values: { input: "A1", raw: 100 } }), event(3, 11, { values: { input: "A1", raw: 104 } })],
+      next_cursor: "v1:3",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const cells = () => rows.children[0]!.children[1]!.children[0]!.children.map((cell) => cell.textContent);
+    expect(cells()).toEqual(["A1", "110", "Calibrating"]);
+    expect(zero.textContent).toContain("3 seconds remaining");
+    api.experiment.mockResolvedValue({ ...EXPERIMENT, elapsed_ns: 5e9 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cells()).toEqual(["A1", "110", "8"]);
+    api.experiment.mockResolvedValue({
+      ...EXPERIMENT, id: "experiment-2", started_at_ns: 5e9, elapsed_ns: 6e9, start_cursor: "v1:4",
+    });
+    api.csvStatus.mockResolvedValue({
+      ...populated, recent: [], latest: { ...reading, values: { input: "A1", raw: 510 } },
+    });
+    api.serviceStatus.mockResolvedValue({
+      service: "linkhub", api_version: 1, run_id: "run-1", cursor: "v1:7",
+    });
+    api.csvSamples.mockResolvedValue({
+      records: [event(5, 5, { values: { input: "A1", raw: 500 } }), event(6, 9.9, { values: { input: "A1", raw: 504 } })],
+      next_cursor: "v1:7",
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cells()).toEqual(["A1", "510", "8"]);
+    expect(timing.textContent).toContain("2 retained samples");
+    expect(api.csvSamples).toHaveBeenCalledWith({
+      after: "v1:4", source: reading.source, limit: 1000, window: { sinceNs: 5e9, untilNs: 10e9 },
+    }, expect.any(AbortSignal));
+    panel.dispose();
+  });
+
+  it("zeroes outside experiments from the last five seconds already received, then clears or yields to an experiment", async () => {
+    vi.setSystemTime(100_000);
+    const { panel, api, rows, zero, zeroButton, clearZero, onError } = setup({
+      ...populated, recent: [], latest: { ...reading, values: { input: "A1", raw: 110 } },
+    });
+    zeroButton.dispatchEvent(new Event("click"));
+    expect(onError).toHaveBeenCalledWith("Cannot zero strain gauges: no CSV samples have been received");
+    api.serviceStatus.mockResolvedValue({
+      service: "linkhub", api_version: 1, run_id: "run-1", cursor: "v1:3",
+    });
+    api.csvSamples.mockResolvedValueOnce({
+      records: [
+        event(1, 94.8, { values: { input: "A1", raw: 1000 } }),
+        event(2, 96, { values: { input: "A1", raw: 100 } }),
+        event(3, 99.9, { values: { input: "A1", raw: 104 } }),
+      ],
+      next_cursor: "v1:3",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const cells = () => rows.children[0]!.children[1]!.children[0]!.children.map((cell) => cell.textContent);
+    expect(cells()).toEqual(["A1", "110"]);
+    expect(clearZero.hidden).toBe(true);
+    const calls = api.csvSamples.mock.calls.length;
+    zeroButton.dispatchEvent(new Event("click"));
+    expect(api.csvSamples).toHaveBeenCalledTimes(calls);
+    expect(cells()).toEqual(["A1", "110", "8"]);
+    expect(zero.textContent).toContain("Manually zeroed from the last 5 seconds received | A1: 2 samples | A2: no baseline samples");
+    expect(clearZero.hidden).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cells()).toEqual(["A1", "110", "8"]);
+    clearZero.dispatchEvent(new Event("click"));
+    expect(cells()).toEqual(["A1", "110"]);
+    zeroButton.dispatchEvent(new Event("click"));
+    api.csvSamples.mockResolvedValue({ records: [], next_cursor: "v1:3" });
+    api.experiment.mockResolvedValue({ ...EXPERIMENT, elapsed_ns: 1e9 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(zeroButton.hidden).toBe(true);
+    expect(cells()).toEqual(["A1", "110", "Calibrating"]);
+    api.experiment.mockResolvedValue(null);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(zeroButton.hidden).toBe(false);
+    expect(cells()).toEqual(["A1", "110"]);
+    expect(onError).toHaveBeenCalledTimes(1);
+    panel.dispose();
+  });
+
+  it("shares the bounded journal-page budget between calibration and graph history", async () => {
+    const { panel, api } = setup(populated);
+    api.experiment.mockResolvedValue(EXPERIMENT);
+    api.serviceStatus.mockResolvedValue({
+      service: "linkhub", api_version: 1, run_id: "run-1", cursor: "v1:50",
+    });
+    api.csvSamples.mockImplementation(async ({ after }) => ({
+      records: [], next_cursor: `v1:${Number(after.slice(3)) + 1}`,
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.csvSamples).toHaveBeenCalledTimes(32);
+    expect(api.csvSamples.mock.calls.every(([options]) => "sinceNs" in options.window)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.csvSamples).toHaveBeenCalledTimes(64);
+    expect(api.csvSamples.mock.calls.some(([options]) => "lastMs" in options.window)).toBe(true);
+    panel.dispose();
+  });
+
   it("plots only the last five minutes and ages out samples without new uploads", async () => {
     vi.setSystemTime(600_000);
     const { panel, api, timing, context, state } = setup(populated);
@@ -102,7 +277,7 @@ describe("CSV pane", () => {
     panel.dispose();
   });
 
-  it("appears on received data and combines alternating rows into four latest input values", async () => {
+  it("appears on received data and combines alternating rows into three latest input values", async () => {
     const { panel, root, button, rows, state, api } = setup();
     await vi.advanceTimersByTimeAsync(0);
     expect(button.hidden).toBe(true);
@@ -116,7 +291,7 @@ describe("CSV pane", () => {
     expect(table.children[0]!.children[0]!.children.map((cell) => cell.textContent))
       .toEqual(["Field", "Latest value"]);
     expect(table.children[1]!.children.map((row) => row.children.map((cell) => cell.textContent)))
-      .toEqual([["A1", "-12.5"], ["A2", "-20"], ["B1", "30"], ["B2", "40"]]);
+      .toEqual([["A1", "-12.5"], ["A2", "-20"], ["B1", "30"]]);
     expect(table.children[1]!.children[0]!.children[1]!.innerHTML).toBe("");
     expect(state.textContent).toContain("Rows received: 10");
     expect(state.textContent).toContain("last received");
@@ -132,12 +307,12 @@ describe("CSV pane", () => {
     await vi.advanceTimersByTimeAsync(0);
     api.csvStatus.mockResolvedValue({
       ...populated, rows_received: 300,
-      latest: { ...reading, values: { input: "B2", raw: 12, gain: 32 } },
+      latest: { ...reading, values: { input: "B1", raw: 12, gain: 64 } },
     });
     await vi.advanceTimersByTimeAsync(1000);
     const fields = rows.children[0]!.children[1]!.children;
     expect(fields.map((row) => row.children.map((cell) => cell.textContent)))
-      .toEqual([["A1", "-12.5"], ["A2", "-20"], ["B1", "30"], ["B2", "12"]]);
+      .toEqual([["A1", "-12.5"], ["A2", "-20"], ["B1", "12"]]);
     expect(state.textContent).toContain("Rows received: 300");
     panel.dispose();
   });
@@ -191,13 +366,15 @@ describe("CSV pane", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(timing.textContent).toContain("2 retained samples");
     expect(context.lineTo).toHaveBeenCalled();
-    expect(api.csvSamples.mock.calls.map(([after]) => after)).toEqual(["v1:0", "v1:2", "v1:7"]);
+    expect(api.csvSamples.mock.calls.map(([options]) => options.after)).toEqual(["v1:0", "v1:2", "v1:7"]);
     finish({ records: Array.from({ length: 5 }, (_, i) => event(i + 8, i / 10 + 1)), next_cursor: "v1:12" });
     await vi.advanceTimersByTimeAsync(0);
     expect(timing.textContent).toContain("7 retained samples");
     await vi.advanceTimersByTimeAsync(1000);
     expect(api.csvSamples).toHaveBeenCalledTimes(3);
-    expect(api.csvSamples).toHaveBeenCalledWith("v1:0", reading.source, 1000, expect.any(AbortSignal));
+    expect(api.csvSamples).toHaveBeenCalledWith({
+      after: "v1:0", source: reading.source, limit: 1000, window: { lastMs: 301000 },
+    }, expect.any(AbortSignal));
     panel.dispose();
   });
 
@@ -216,7 +393,7 @@ describe("CSV pane", () => {
     });
     api.csvSamples.mockResolvedValueOnce({ records: [event(3, 0.2)], next_cursor: "v1:3" });
     await vi.advanceTimersByTimeAsync(1000);
-    expect(api.csvSamples.mock.lastCall?.[0]).toBe("v1:2");
+    expect(api.csvSamples.mock.lastCall?.[0].after).toBe("v1:2");
     expect(timing.textContent).toContain("3 retained samples");
     panel.dispose();
   });
@@ -226,14 +403,14 @@ describe("CSV pane", () => {
     api.serviceStatus.mockResolvedValue({
       service: "linkhub", api_version: 1, run_id: "run-1", cursor: "v1:40",
     });
-    api.csvSamples.mockImplementation(async (after) => ({
+    api.csvSamples.mockImplementation(async ({ after }) => ({
       records: [], next_cursor: `v1:${Number(after.slice(3)) + 1}`,
     }));
     await vi.advanceTimersByTimeAsync(0);
     expect(api.csvSamples).toHaveBeenCalledTimes(32);
     await vi.advanceTimersByTimeAsync(1000);
     expect(api.csvSamples).toHaveBeenCalledTimes(40);
-    expect(api.csvSamples.mock.calls[32]?.[0]).toBe("v1:32");
+    expect(api.csvSamples.mock.calls[32]?.[0].after).toBe("v1:32");
     panel.dispose();
   });
 
@@ -263,13 +440,13 @@ describe("CSV pane", () => {
     });
     api.csvSamples.mockResolvedValueOnce({ records: [event(1, 2)], next_cursor: "v1:1" });
     await vi.advanceTimersByTimeAsync(1000);
-    expect(api.csvSamples.mock.lastCall?.[0]).toBe("v1:0");
+    expect(api.csvSamples.mock.lastCall?.[0].after).toBe("v1:0");
     expect(timing.textContent).toContain("1 retained samples");
     expect(timing.textContent).not.toContain("Timing unavailable");
     panel.dispose();
   });
 
-  it("plots four raw input traces and means while retaining filename, receive time, and row count", async () => {
+  it("plots three raw input traces and means while retaining filename, receive time, and row count", async () => {
     const { panel, api, context, rows, state } = setup({
       ...populated, columns: ["rownum", "device_time", "input", "raw", "gain", "temperature"],
       latest: { ...reading, values: { input: "B2", raw: 4, gain: 32, temperature: 999999 } },
@@ -290,14 +467,14 @@ describe("CSV pane", () => {
     ]));
     expect(labels).not.toContain("temperature");
     expect(rows.children[0]!.children[1]!.children.map((row) => row.children[0]!.textContent))
-      .toEqual(["A1", "A2", "B1", "B2"]);
+      .toEqual(["A1", "A2", "B1"]);
     expect(state.textContent).toContain("bench.csv");
     expect(state.textContent).toContain("last received");
     expect(state.textContent).toContain("Rows received: 10");
     panel.dispose();
   });
 
-  it.each([320, 850])("lays out measured legend labels without overlap at %i px", async (width) => {
+  it.each([320, 850])("lays out each channel's legend without overlap at %i px", async (width) => {
     const { panel, api, context } = setup(populated, width);
     api.serviceStatus.mockResolvedValue({
       service: "linkhub", api_version: 1, run_id: "run-1", cursor: "v1:1",
@@ -305,22 +482,21 @@ describe("CSV pane", () => {
     api.csvSamples.mockResolvedValueOnce({ records: [event(1, 0)], next_cursor: "v1:1" });
     await vi.advanceTimersByTimeAsync(0);
     const names = CSV_INPUTS.flatMap((input) => [`${input} raw`, `${input} 1 s mean`]);
-    const labels = context.fillText.mock.calls.filter(([text]) => names.includes(text)).slice(-8);
-    expect(labels).toHaveLength(8);
+    const labels = context.fillText.mock.calls.filter(([text]) => names.includes(text)).slice(-names.length);
+    expect(labels).toHaveLength(names.length);
     for (const [index, [text, x, y]] of labels.entries()) {
       const labelWidth = context.measureText(text).width;
       expect(x).toBeGreaterThanOrEqual(77);
       expect(x + labelWidth).toBeLessThanOrEqual(width - 10);
       const previous = labels[index - 1];
-      if (previous && previous[2] === y) {
+      if (index % 2 !== 0 && previous && previous[2] === y) {
         expect(x).toBeGreaterThanOrEqual(previous[1] + context.measureText(previous[0]).width + 18);
       }
     }
-    if (width === 320) expect(labels[7]![2]).toBeGreaterThan(labels[0]![2]);
     panel.dispose();
   });
 
-  it("connects each raw input across rows acquired for the other three inputs", async () => {
+  it("connects each raw input across rows acquired for the other inputs", async () => {
     const { panel, api, context } = setup(populated);
     let segments = 0;
     const rawStrokes: number[] = [];
@@ -340,7 +516,7 @@ describe("CSV pane", () => {
       next_cursor: "v1:8",
     });
     await vi.advanceTimersByTimeAsync(0);
-    expect(rawStrokes.slice(-4)).toEqual([1, 1, 1, 1]);
+    expect(rawStrokes.filter((segments) => segments > 0).slice(-4)).toEqual([1, 1, 1, 1]);
     panel.dispose();
   });
 
@@ -373,7 +549,7 @@ describe("CSV pane", () => {
     expect(timing.textContent).toContain("1 retained samples");
     api.csvSamples.mockResolvedValueOnce({ records: [event(2, 0.5)], next_cursor: "v1:2" });
     await vi.advanceTimersByTimeAsync(1000);
-    expect(api.csvSamples.mock.lastCall?.[0]).toBe("v1:1");
+    expect(api.csvSamples.mock.lastCall?.[0].after).toBe("v1:1");
     expect(timing.textContent).toContain("2 retained samples");
     panel.dispose();
   });
@@ -389,7 +565,7 @@ describe("CSV pane", () => {
     let finish!: (batch: DiagnosticBatch) => void;
     api.csvSamples.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     await vi.advanceTimersByTimeAsync(1000);
-    const signal = api.csvSamples.mock.lastCall?.[3];
+    const signal = api.csvSamples.mock.lastCall?.[1];
     panel.dispose();
     expect(signal?.aborted).toBe(true);
     finish({ records: [event(1, 0)], next_cursor: "v1:1" });
@@ -413,23 +589,79 @@ function event(sequence: number, time: number, overrides: Record<string, unknown
 
 function sample(time: number, raw: number | null, input: CsvInput = "A1"): CsvSample {
   return {
-    filename: "bench.csv", epoch: 0, time, reset: false,
-    A1: null, A2: null, B1: null, B2: null, [input]: raw,
+    sequence: 0n, filename: "bench.csv", epoch: 0, time, reset: false,
+    A1: null, A2: null, B1: null, [input]: raw,
   };
 }
 
 describe("CSV one-second averaging", () => {
-  it("demultiplexes labeled signed raw counts without copying values into other inputs", () => {
+  it("averages only finite readings received in each experiment's first five seconds", () => {
+    const calibration = new CsvCalibration(EXPERIMENT);
+    const records = [
+      event(1, 9.99, { values: { input: "A1", raw: -1000 } }),
+      event(2, 10, { values: { input: "A1", raw: 100 } }),
+      event(3, 11, { values: { input: "A1", raw: 104 } }),
+      event(4, 14.999, { values: { input: "B1", raw: -300 } }),
+      event(5, 15, { values: { input: "A1", raw: 9999 } }),
+      event(6, 12, { values: { input: "A2", raw: NaN } }),
+    ];
+    calibration.append(records);
+    expect(calibration.offsets).toEqual({ A1: 102, A2: null, B1: -300 });
+    expect(calibration.counts).toEqual({ A1: 2, A2: 0, B1: 1 });
+    expect(records[1]!.data.fields.values).toEqual({ input: "A1", raw: 100 });
+    calibration.complete = true;
+    calibration.append([event(7, 12, { values: { input: "A1", raw: 9999 } })]);
+    expect(calibration.offsets.A1).toBe(102);
+  });
+
+  it("zeroes both raw traces and rolling means without mutating raw samples", () => {
+    const samples = [sample(10, 100), sample(10.2, 200, "B1"), sample(10.9, 104), sample(11.5, 196, "B1")];
+    const points = csvSeries(samples, { A1: 102, A2: null, B1: 198 })[0]!;
+    expect(points.map((point) => point.A1)).toEqual([-2, null, 2, null]);
+    expect(points.map((point) => point.means.A1)).toEqual([-2, -2, 0, 2]);
+    expect(points.map((point) => point.B1)).toEqual([null, 2, null, -2]);
+    expect(samples[0]!.A1).toBe(100);
+    expect(csvSeries([sample(10, 123, "A2")], { A1: 102, A2: null, B1: 198 })[0]![0]!.A2).toBeNull();
+  });
+
+  it("demultiplexes labeled signed raw counts and drops the disconnected B2 input", () => {
     const model = new CsvModel();
-    const raw = [-8388608, 0, 8388607, -42];
-    model.append(CSV_INPUTS.map((input, index) =>
-      event(index + 1, index / 10, { values: { input, raw: raw[index], gain: index % 2 ? 32 : 64 } })));
+    const raw = [-8388608, 0, 8388607];
+    model.append([
+      ...CSV_INPUTS.map((input, index) =>
+        event(index + 1, index / 10, { values: { input, raw: raw[index], gain: index % 2 ? 32 : 64 } })),
+      event(4, 0.3, { values: { input: "B2", raw: -42, gain: 32 } }),
+    ]);
     expect(model.samples.map((sample) => CSV_INPUTS.map((input) => sample[input]))).toEqual([
-      [-8388608, null, null, null], [null, 0, null, null],
-      [null, null, 8388607, null], [null, null, null, -42],
+      [-8388608, null, null], [null, 0, null], [null, null, 8388607],
     ]);
     expect(csvSeries(model.samples)[0]!.at(-1)!.means)
-      .toEqual({ A1: -8388608, A2: 0, B1: 8388607, B2: -42 });
+      .toEqual({ A1: -8388608, A2: 0, B1: 8388607 });
+  });
+
+  describe("CSV magnitude scaling", () => {
+    it.each([[-0.0002, 0.0003], [-8_388_608, 8_388_607], [0, 0]])(
+      "covers the observed extent [%s, %s] with a finite, nonzero axis", (min, max) => {
+        const range = csvAxisRange([min, max]);
+        expect(range.min).toBeLessThanOrEqual(min);
+        expect(range.max).toBeGreaterThanOrEqual(max);
+        expect(Number.isFinite(range.max - range.min)).toBe(true);
+        expect(range.max).toBeGreaterThan(range.min);
+      },
+    );
+
+    it("uses the nearest-rank 95th absolute percentile with symmetric limits, without mutating samples", () => {
+      const values = [...Array<number>(38).fill(-2), 1e6, -1e6];
+      const original = values.slice();
+      const range = csvAxisRange(values);
+      expect(range.min).toBe(-2);
+      expect(range.max).toBe(2);
+      expect(range.ticks.every((tick) => tick >= -2 && tick <= 2)).toBe(true);
+      expect(values).toEqual(original);
+      expect(csvAxisRange([0, 0, 0]).max).toBe(1);
+      expect(csvAxisRange([1.23]).max).toBe(1.23);
+      expect(csvAxisRange([-0.002, 0.003]).max).toBe(0.003);
+    });
   });
 
   it("uses irregular acquisition spacing, inclusive window edges, and independent alternating inputs", () => {
@@ -440,7 +672,6 @@ describe("CSV one-second averaging", () => {
     expect(points.map((point) => point.means.A1)).toEqual([2, 3, 3, 5, 5, 8]);
     expect(points.map((point) => point.means.B1)).toEqual([null, 12, 12, 15, 15, 15]);
     expect(points.map((point) => point.means.A2)).toEqual([null, null, null, null, null, null]);
-    expect(points.map((point) => point.means.B2)).toEqual([null, null, null, null, null, null]);
   });
 
   it("sorts out-of-order rows in one epoch and includes equal timestamps", () => {
@@ -463,10 +694,9 @@ describe("CSV one-second averaging", () => {
     expect(csvSample(event(1, 0, { time_quality: "unavailable" }))?.time).toBeNull();
     expect(csvSample(event(1, 0, { clock_epoch: null }))?.time).toBeNull();
     expect(csvSample(event(1, 0, { values: { input: "A1", raw: NaN } })))
-      .toMatchObject({ A1: null, A2: null, B1: null, B2: null });
-    expect(csvSample(event(1, 0, { values: { input: "B2", raw: "10" } }))?.B2).toBeNull();
-    expect(csvSample(event(1, 0, { values: { input: "A", raw: 10 } })))
-      .toMatchObject({ A1: null, A2: null, B1: null, B2: null });
+      .toMatchObject({ A1: null, A2: null, B1: null });
+    expect(csvSample(event(1, 0, { values: { input: "A2", raw: "10" } }))?.A2).toBeNull();
+    expect(csvSample(event(1, 0, { values: { input: "A", raw: 10 } }))).toBeNull();
   });
 
   it("retains at most 10,000 samples without relying on the five-row status preview", () => {

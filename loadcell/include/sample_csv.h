@@ -13,11 +13,12 @@ constexpr char sampleCsvHeader[] =
 struct Sample {
     timeval timestamp;
     uint32_t uptimeMs;
-    CaptureValues values;
+    uint32_t configRevision;
+    InputReading reading;
 };
 
 inline int formatSampleCsv(
-    const Sample &sample, unsigned amplifier, uint32_t row, char *buffer, size_t capacity
+    const Sample &sample, uint32_t row, char *buffer, size_t capacity
 ) {
     tm localTime;
     if (localtime_r(&sample.timestamp.tv_sec, &localTime) == nullptr) {
@@ -29,6 +30,6 @@ inline int formatSampleCsv(
         "%" PRIu32 ",%02d:%02d:%02d.%03ld,%" PRIu64 ",%s,%" PRId32 ",%u\n",
         row, localTime.tm_hour, localTime.tm_min, localTime.tm_sec,
         static_cast<long>(sample.timestamp.tv_usec / 1000), unixUs,
-        captureLabel(sample.values, amplifier), sample.values.raw[amplifier],
-        static_cast<unsigned>(captureGain(sample.values)));
+        inputLabel(sample.reading), sample.reading.raw,
+        static_cast<unsigned>(sample.reading.gain));
 }

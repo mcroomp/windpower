@@ -187,7 +187,7 @@ export class CameraPanel {
       this.previewStatus.textContent = "Camera disconnected.";
     }
     void this.refreshPreview();
-    const now = Date.now();
+    const now = camera.now_ns / 1e6;
     this.videos.hidden = camera.experiment_id === null;
     this.videos.replaceChildren(...listItems(
       camera.videos.map((video) => describeVideo(video, now)),
