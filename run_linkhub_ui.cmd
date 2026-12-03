@@ -9,6 +9,7 @@ set "SETUP_DONE=0"
 set "CONNECTION="
 set "BAUD="
 set "PORT="
+set "IP_ARG="
 
 :parse_args
 if "%~1"=="" goto args_done
@@ -19,6 +20,11 @@ if /i "%~1"=="--build" (
 )
 if /i "%~1"=="--configure-firewall" (
     set "CONFIGURE_FIREWALL=1"
+    shift
+    goto parse_args
+)
+if /i "%~1"=="--ip" (
+    set "IP_ARG=--ip"
     shift
     goto parse_args
 )
@@ -45,7 +51,7 @@ if not defined PORT set "PORT=8999"
 if not defined LINKHUB_HTTPS_PORT set "LINKHUB_HTTPS_PORT=9443"
 
 if not defined CONNECTION (
-    echo Usage: %~nx0 [--build] [--configure-firewall] ^<connection^> [baud] [port]
+    echo Usage: %~nx0 [--build] [--configure-firewall] [--ip] ^<connection^> [baud] [port]
     echo.
     echo Hardware:
     echo   %~nx0 auto
@@ -53,6 +59,7 @@ if not defined CONNECTION (
     echo   %~nx0 COM7 57600 8999
     echo   %~nx0 --build auto
     echo   %~nx0 --configure-firewall auto
+    echo   %~nx0 --ip auto
     echo   %~nx0 ble:DroneBridge
     echo.
     echo SITL:
@@ -112,7 +119,6 @@ if "%CONFIGURE_FIREWALL%"=="1" (
     )
 )
 echo [INFO] Starting LinkHub on http://0.0.0.0:%PORT%/ (all network interfaces)
-echo [INFO] LAN access: http://%COMPUTERNAME%.local:%PORT%/ or https://%COMPUTERNAME%.local:%LINKHUB_HTTPS_PORT%/ (phone cameras)
 echo [INFO] Connection: %CONNECTION%  Baud: %BAUD%
 echo [INFO] Press Ctrl+C to stop.
 call :run_linkhub
@@ -128,6 +134,7 @@ call "%REPO%\linkhub\target\release\linkhub.exe" serve ^
     --listen 0.0.0.0 ^
     --port "%PORT%" ^
     --https-port "%LINKHUB_HTTPS_PORT%" ^
+    %IP_ARG% ^
     --data-dir "%REPO%\simulation\logs\linkhub" ^
     --static-dir "%REPO%\linkhub-ui\dist" ^
     --motor-name-prefix BLDC ^

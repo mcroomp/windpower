@@ -426,17 +426,26 @@ With `--listen 0.0.0.0` or `::`, the certificate covers `localhost`, `127.0.0.1`
 and `<computername>.local`, using the lowercase short OS hostname. Its identity
 does not change when DHCP assigns a different LAN IP. An explicit non-loopback
 `--listen IP` uses that IP instead of the computer name.
+Add `--ip` to `serve` or `run_linkhub_ui.cmd` to use a numeric local IP with
+wildcard listeners. LinkHub asks the OS routing table for an address in the
+listener's address family, without sending packets or requiring Internet access.
+The address is selected once at startup and shared by the printed HTTP/HTTPS
+URLs, certificate, and camera URL/QR code; the actual bind address is unchanged.
+On machines with multiple network interfaces, use an explicit `--listen IP`
+to select the interface. Failure to determine an IP is reported rather than
+silently switching back to a hostname.
 `GET /v1/camera` returns the phone URL
-`https://<computername>.local:<https-port>/camera` for all-interface listeners,
-a QR code SVG (`qr_svg`), the
+`https://<advertised-host>:<https-port>/camera`, a QR code SVG (`qr_svg`), the
 connected phones (`phones`), and, while an experiment runs, its
 `experiment_id` and the recordings received so far (`videos`). When
 `--listen` is loopback or HTTPS is off, it returns `url: null` with a
-`reason`. The client network must resolve the computer's `.local` name (normally
-through mDNS); the certificate does not advertise a hostname or configure DNS.
-Existing IP-based certificates regenerate once when switching to the hostname,
-so clients must accept the new self-signed certificate. The certificate remains
-self-signed, not publicly trusted.
+`reason`. In hostname mode, the client network must resolve the computer's
+`.local` name (normally through mDNS); the certificate does not advertise a
+hostname or configure DNS.
+Switching between hostname and IP mode, or restarting IP mode after the selected
+address changes, regenerates the certificate; clients must accept the new
+certificate warning. Restart LinkHub after a LAN IP change in IP mode. The
+certificate remains self-signed, not publicly trusted.
 
 `GET /camera` serves a self-contained page (`linkhub/src/camera.html`). A
 phone enables its camera once (one permission prompt; reloads reconnect

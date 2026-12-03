@@ -1,10 +1,4 @@
-use std::{
-    collections::HashMap,
-    net::{IpAddr, SocketAddr},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -1623,13 +1617,8 @@ async fn camera_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>
     let store = require_experiments(&state)?;
     let url = match state.camera {
         None => Err("HTTPS is off; start LinkHub with --https-port for phone cameras".to_owned()),
-        Some(camera) => crate::tls::lan_host(camera.listen).map(|host| {
-            let authority = match host.parse::<IpAddr>() {
-                Ok(address) => SocketAddr::new(address, camera.https_port).to_string(),
-                Err(_) => format!("{host}:{}", camera.https_port),
-            };
-            format!("https://{authority}/camera")
-        }),
+        Some(camera) => crate::tls::lan_url(camera.address, camera.https_port, "https")
+            .map(|url| format!("{url}/camera")),
     };
     let (url, reason) = match url {
         Ok(url) => (Some(url), None),
@@ -2234,7 +2223,7 @@ mod tests {
                 Some(ExperimentConfig {
                     directory: temp.path().join("experiments"),
                     camera: Some(CameraConfig {
-                        listen: listen.parse().unwrap(),
+                        address: listen.parse().unwrap(),
                         https_port: 9443,
                     }),
                 }),
@@ -2267,7 +2256,7 @@ mod tests {
             Some(ExperimentConfig {
                 directory: temp.path().join("experiments"),
                 camera: Some(CameraConfig {
-                    listen: "192.168.1.20".parse().unwrap(),
+                    address: "192.168.1.20".parse().unwrap(),
                     https_port: 9443,
                 }),
             }),

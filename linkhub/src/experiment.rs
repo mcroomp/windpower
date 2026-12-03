@@ -98,7 +98,7 @@ pub struct ExperimentConfig {
 
 #[derive(Clone, Copy, Debug)]
 pub struct CameraConfig {
-    pub listen: IpAddr,
+    pub address: IpAddr,
     pub https_port: u16,
 }
 

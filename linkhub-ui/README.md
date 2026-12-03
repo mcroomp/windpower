@@ -147,6 +147,16 @@ TypeScript check:
 .\run_linkhub_ui.cmd --build auto
 ```
 
+Add `--ip` to use the local IP instead of the `.local` computer name in
+displayed URLs and the camera QR code:
+
+```powershell
+.\run_linkhub_ui.cmd --ip auto
+```
+
+See [phone HTTPS identity](../design/linkhub.md#phone-video) for address
+selection and certificate behavior.
+
 `setup.cmd` owns tool installation, uv-managed Python, dependencies, and both
 builds; see the [root setup instructions](../README.md#running-tests).
 The launcher also runs setup automatically when either build artifact is
@@ -165,7 +175,8 @@ With compatible artifacts present, a normal launch needs no Python or uv.
 - listens on `0.0.0.0` (all network interfaces) for HTTP and HTTPS. From another
   device, use `http://<computername>.local:8999` or
   `https://<computername>.local:9443`, not `0.0.0.0`. The HTTPS certificate and
-  camera QR code use that `.local` hostname; the client network must resolve it.
+  camera QR code use that `.local` hostname by default; `--ip` uses the selected
+  local IP instead when hostname resolution is unavailable.
   Windows Firewall must allow the selected ports on the trusted network.
   See [phone HTTPS identity](../design/linkhub.md#phone-video);
 - serves `linkhub-ui\dist` through LinkHub's `--static-dir`;

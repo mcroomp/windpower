@@ -633,6 +633,26 @@ def test_prebuilt_launcher_does_not_require_python_uv_or_winget(
     assert "Starting LinkHub" in result.stdout
     assert not commands(bootstrap)
     assert "MOCK_SERVER" in result.stdout
+    assert "--ip" not in result.stdout
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("arguments", [
+    ["--ip", "auto", "auto", "9123"],
+    ["auto", "--ip", "auto", "9123"],
+    ["auto", "auto", "9123", "--ip"],
+])
+def test_launcher_forwards_ip_advertising_without_consuming_positional_arguments(
+    bootstrap: tuple[Path, Path, Path, dict[str, str]], arguments: list[str],
+):
+    server_artifacts(bootstrap)
+    result = run_script(bootstrap, "run_linkhub_ui.cmd", *arguments)
+    assert result.returncode == 7, result.stdout + result.stderr
+    assert '--connection "auto"' in result.stdout
+    assert '--port "9123"' in result.stdout
+    assert "--ip" in result.stdout
+    assert ".local" not in result.stdout
+    assert not commands(bootstrap)
 
 
 @WINDOWS_ONLY
