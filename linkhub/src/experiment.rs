@@ -33,7 +33,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -111,6 +112,16 @@ pub struct VideoStream {
     pub finished: bool,
 }
 
+/// Capture metadata and a bounded in-memory thumbnail, never journaled.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CameraCapture {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub frame_rate: Option<f64>,
+    #[serde(skip_serializing)]
+    pub preview: Option<String>,
+}
+
 /// A phone camera page that has recently sent a heartbeat.
 #[derive(Clone, Debug, Serialize)]
 pub struct CameraPhone {
@@ -118,6 +129,7 @@ pub struct CameraPhone {
     pub label: String,
     /// The experiment the phone reports it is recording, if any.
     pub recording: Option<Uuid>,
+    pub capture: Option<CameraCapture>,
     pub last_seen_ns: u64,
 }
 
@@ -496,8 +508,21 @@ impl ExperimentStore {
         stream: &str,
         label: &str,
         recording: Option<Uuid>,
+        capture: Option<CameraCapture>,
     ) -> Result<Option<ActiveExperiment>, ExperimentError> {
         validate_stream_id(stream)?;
+        if let Some(preview) = capture
+            .as_ref()
+            .and_then(|capture| capture.preview.as_ref())
+            && (preview.len() > 128 * 1024
+                || preview
+                    .strip_prefix("data:image/jpeg;base64,")
+                    .is_none_or(|data| data.is_empty() || BASE64.decode(data).is_err()))
+        {
+            return Err(ExperimentError::InvalidVideo(
+                "camera preview must be a JPEG data URL of at most 128 KiB".to_owned(),
+            ));
+        }
         let label: String = label.trim().chars().take(MAX_CAMERA_LABEL_CHARS).collect();
         let phone = CameraPhone {
             stream: stream.to_owned(),
@@ -507,6 +532,7 @@ impl ExperimentStore {
                 label
             },
             recording,
+            capture,
             last_seen_ns: wall_time_ns(),
         };
         self.cameras
@@ -523,6 +549,16 @@ impl ExperimentStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(stream)
             .is_some()
+    }
+
+    /// A phone that sent a heartbeat within [`CAMERA_TIMEOUT`].
+    pub fn camera(&self, stream: &str) -> Option<CameraPhone> {
+        self.cameras
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(stream)
+            .filter(|(_, seen)| seen.elapsed() < CAMERA_TIMEOUT)
+            .map(|(phone, _)| phone.clone())
     }
 
     /// Phones that sent a heartbeat within [`CAMERA_TIMEOUT`].

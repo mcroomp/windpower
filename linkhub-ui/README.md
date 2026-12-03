@@ -290,7 +290,12 @@ file format.
 
 To record video, click **📷 Cameras** (it shows how many phones are connected)
 and scan the QR code with each phone. Accept the self-signed certificate
-warning and tap **Enable camera** once, then leave the page open. From then
+warning and tap **Enable camera** once, then leave the page open. Choose the
+resolution and frame rate on the phone; use **Apply camera settings** to change
+them between recordings. See [phone video](../design/linkhub.md#phone-video)
+for capture settings and device support. The camera list shows each phone's
+actual resolution and frame rate; click a camera to open a periodically
+refreshed image preview, even outside an experiment. From then
 on, every phone records each experiment automatically into its own video file
 in the experiment directory, starting on **Start** and finishing on **Stop**.
 Tap **Disconnect** on the phone to finish any recording and remove it.

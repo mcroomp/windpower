@@ -22,7 +22,7 @@ function cameraStatus(devices: string[] = [], chunks = 0): CameraStatus {
   return {
     url: null, reason: null, qr_svg: null, experiment_id: INFO.id,
     phones: devices.map((stream) => ({
-      stream, label: stream, recording: INFO.id, last_seen_ns: Date.now() * 1e6,
+      stream, label: stream, recording: INFO.id, capture: null, last_seen_ns: Date.now() * 1e6,
     })),
     videos: devices.map((stream) => ({
       stream: `${stream}-abcd`, file: `video-${stream}-abcd.webm`,

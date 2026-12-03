@@ -441,8 +441,28 @@ self-signed, not publicly trusted.
 `GET /camera` serves a self-contained page (`linkhub/src/camera.html`). A
 phone enables its camera once (one permission prompt; reloads reconnect
 without a tap once permission is granted) and stays registered independently
-of experiments: every 1.5 s it posts
-`POST /v1/camera/{device}/heartbeat` with `{label, recording}` and receives
+of experiments. The phone page saves resolution and frame-rate selections
+locally. **Auto** retains the preferred 1080p capture and browser-selected frame
+rate; explicit selections request exact constraints and report unsupported
+combinations. The page shows the actual capture dimensions and frame rate.
+Once the camera is enabled, reported `getCapabilities()` ranges disable
+out-of-range resolution and frame-rate presets; **Auto** stays available.
+Ranges refresh after successful setting changes and reset if the camera is
+lost. Missing ranges leave the corresponding presets available, with a notice
+when no ranges can be read. In-range combinations still require exact-constraint
+validation; filtering does not probe combinations or enumerate native modes.
+Settings can be applied while waiting, but are locked during recording.
+Each heartbeat also carries `capture` with the actual `width`, `height`,
+`frame_rate`, and a JPEG preview scaled to at most 480 pixels on either axis.
+Only the latest thumbnail is kept in memory (maximum 128 KiB); thumbnails
+are not journaled or saved with experiments. Camera status includes capture
+metadata but excludes image data. `GET /v1/camera/{device}/preview` returns
+`{image}` with the JPEG data URL, or `null` until a frame is available, and
+disables response caching. Disconnected or timed-out phones return 404.
+Clicking a camera in the LinkHub dialog opens its preview, refreshed about
+every 1.5 s while the dialog is open, including outside experiments.
+Every 1.5 s it posts
+`POST /v1/camera/{device}/heartbeat` with `{label, recording, capture}` and receives
 `{active}`, the running experiment or `null`. LinkHub lists a phone as
 connected for 10 s after its last heartbeat. **Disconnect** on the phone
 finishes and uploads any recording, releases the camera, and calls
