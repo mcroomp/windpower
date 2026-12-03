@@ -41,9 +41,7 @@ describe("recorded SITL demo", () => {
     const { api } = fixture();
     expect(await api.motorStatus()).toEqual({ available: false });
     for (const action of [
-      () => api.motorDevices(),
-      () => api.connectMotor("motor-1"),
-      () => api.runMotor("motor-1", 10, "forward", 2000),
+      () => api.runMotor("motor-1", "connection-1", 10, "forward", 2000),
       () => api.stopMotor(),
     ]) {
       await expect(action()).rejects.toMatchObject({ status: 403, message: expect.stringContaining("read-only") });

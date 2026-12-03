@@ -11,6 +11,7 @@ const WINDOW_SECONDS = 5 * 60;
 export class CsvPanel {
   private readonly controller = new AbortController();
   private readonly state: HTMLElement;
+  private readonly summary: HTMLElement;
   private readonly rows: HTMLElement;
   private readonly canvases: HTMLCanvasElement[];
   private readonly zeroState: HTMLElement;
@@ -24,7 +25,6 @@ export class CsvPanel {
   private source: string | undefined;
   private totalRows = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
-  private received = false;
   private disposed = false;
   private lastError: string | null = null;
   private calibration: CsvCalibration | null = null;
@@ -35,22 +35,23 @@ export class CsvPanel {
   private serverTime: { seconds: number; at: number } | null = null;
 
   constructor(
-    private readonly button: HTMLButtonElement,
     private readonly root: HTMLElement,
     private readonly api: Pick<LinkHubApi, "csvStatus" | "csvSamples" | "serviceStatus" | "experiment">,
     private readonly onError: (message: string) => void,
   ) {
     root.innerHTML = `
-      <div class="csv-head"><h2>CSVs</h2><span data-csv="state" role="status"></span>
+      <div class="csv-head" data-panel-summary><span data-csv="summary" role="status">Waiting for CSV samples</span>
         <button type="button" data-csv="zero-button" title="Average each input over the last 5 seconds received and display readings relative to it">Zero gauges</button>
         <button type="button" data-csv="clear-zero" hidden>Clear zero</button>
       </div>
+      <div data-csv="state" role="status"></div>
       <div data-csv="zero" role="status"></div>
       ${CSV_INPUTS.map((input) => `<canvas class="csv-chart" data-csv="chart-${input}" aria-label="${input} ADC counts and trailing one-second average, symmetric 95th-percentile magnitude scale"></canvas>`).join("\n")}
       <div data-csv="timing" role="status"></div>
       <div class="csv-rows" data-csv="rows"></div>
     `;
     this.state = this.element('[data-csv="state"]');
+    this.summary = this.element('[data-csv="summary"]');
     this.rows = this.element('[data-csv="rows"]');
     this.zeroState = this.element('[data-csv="zero"]');
     this.zeroButton = this.element('[data-csv="zero-button"]') as HTMLButtonElement;
@@ -65,9 +66,6 @@ export class CsvPanel {
     this.timing = this.element('[data-csv="timing"]');
     this.observer = new ResizeObserver(() => this.draw());
     for (const canvas of this.canvases) this.observer.observe(canvas);
-    button.hidden = true;
-    root.hidden = true;
-    button.addEventListener("click", this.toggle);
     void this.refresh();
   }
 
@@ -76,7 +74,6 @@ export class CsvPanel {
     clearTimeout(this.timer);
     this.controller.abort();
     this.observer.disconnect();
-    this.button.removeEventListener("click", this.toggle);
     this.zeroButton.removeEventListener("click", this.zero);
     this.clearZeroButton.removeEventListener("click", this.clearZero);
   }
@@ -97,12 +94,6 @@ export class CsvPanel {
     this.manualZero = null;
     if (this.status) this.render(this.status);
     this.draw();
-  };
-
-  private readonly toggle = (): void => {
-    this.root.hidden = !this.root.hidden;
-    this.button.setAttribute("aria-pressed", String(!this.root.hidden));
-    if (!this.root.hidden) this.draw();
   };
 
   private async refresh(): Promise<void> {
@@ -165,6 +156,9 @@ export class CsvPanel {
       const message = `CSV data unavailable: ${error instanceof Error ? error.message : String(error)}`;
       this.state.textContent = message;
       this.state.classList.toggle("error", true);
+      this.summary.textContent = message;
+      this.summary.title = message;
+      this.summary.classList.toggle("error", true);
       if (message !== this.lastError) this.onError(message);
       this.lastError = message;
     } finally {
@@ -216,9 +210,11 @@ export class CsvPanel {
   private render(status: CsvStatus): void {
     this.status = status;
     if (!status.available || !status.latest) {
-      this.button.hidden = true;
-      this.root.hidden = true;
-      this.button.setAttribute("aria-pressed", "false");
+      this.state.textContent = status.available ? "Waiting for CSV samples" : "CSV input unavailable";
+      this.summary.textContent = this.state.textContent;
+      this.summary.title = this.state.textContent;
+      this.state.classList.toggle("error", false);
+      this.summary.classList.toggle("error", false);
       this.rows.replaceChildren();
       this.model.clear();
       this.calibration = null;
@@ -226,14 +222,7 @@ export class CsvPanel {
       this.cursor = "v1:0";
       this.source = undefined;
       this.draw();
-      this.received = false;
       return;
-    }
-    this.button.hidden = false;
-    if (!this.received) {
-      this.root.hidden = false;
-      this.button.setAttribute("aria-pressed", "true");
-      this.received = true;
     }
     const time = (ns: number) => new Date(ns / 1e6).toLocaleTimeString();
     this.state.classList.toggle("error", false);
@@ -258,6 +247,15 @@ export class CsvPanel {
       }
     }
     const fields = CSV_INPUTS.filter((field) => latest[field] !== null);
+    this.summary.classList.toggle("error", false);
+    this.summary.textContent = `${fields.map((field) => {
+      const offset = zeroed?.offsets[field];
+      const value = this.calibration && !this.calibration.complete ? "calibrating"
+        : zeroed && (offset === null || offset === undefined) ? "no baseline"
+        : String(latest[field]! - (offset ?? 0));
+      return `${field} ${value}`;
+    }).join(" / ") || "No gauge readings"} | ${status.rows_received} rows`;
+    this.summary.title = this.state.textContent;
     for (const field of fields) {
       const tr = document.createElement("tr");
       const cells = [field, String(latest[field])];

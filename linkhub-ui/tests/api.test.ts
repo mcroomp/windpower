@@ -86,22 +86,17 @@ describe("typed wire contract", () => {
     expect(signal.aborted).toBe(true);
   });
 
-  it("uses the motor discovery, exact selection, leased command and stop endpoints", async () => {
+  it("binds leased motor commands to the automatically connected device and connection", async () => {
     const fetchMock = stubFetch({ available: true });
     const api = new LinkHubApi();
     await api.motorStatus();
-    await api.motorDevices();
-    await api.connectMotor("motor-2");
-    expect(requestBody(fetchMock)).toEqual({ device_id: "motor-2" });
-    await api.runMotor("motor-2", 15, "forward", 2000);
+    await api.runMotor("motor-2", "connection-2", 15, "forward", 2000);
     expect(requestBody(fetchMock)).toEqual({
-      device_id: "motor-2", speed_percent: 15, direction: "forward", timeout_ms: 2000,
+      device_id: "motor-2", control_id: "connection-2", speed_percent: 15, direction: "forward", timeout_ms: 2000,
     });
     await api.stopMotor();
     expect(fetchMock.mock.calls.map(([url, init]) => [url, init.method])).toEqual([
       ["/v1/motor", "GET"],
-      ["/v1/motor/devices", "GET"],
-      ["/v1/motor/connect", "POST"],
       ["/v1/motor", "PUT"],
       ["/v1/motor/stop", "POST"],
     ]);

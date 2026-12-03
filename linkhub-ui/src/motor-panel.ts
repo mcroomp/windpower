@@ -12,14 +12,12 @@ export class MotorPanel {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private status: MotorStatus | null = null;
   private ownedDevice: string | null = null;
+  private ownedConnection: string | null = null;
   private leaseExperimentId: string | null = null;
   private leaseDeadline = 0;
   private revision = 0;
   private pollEpoch = 0;
   private error: string | null = null;
-  private readonly device: HTMLSelectElement;
-  private readonly scanButton: HTMLButtonElement;
-  private readonly connectButton: HTMLButtonElement;
   private readonly speed: HTMLInputElement;
   private readonly speedValue: HTMLOutputElement;
   private readonly onButton: HTMLButtonElement;
@@ -39,39 +37,32 @@ export class MotorPanel {
 
   constructor(
     root: HTMLElement,
-    private readonly api: Pick<LinkHubApi, "motorStatus" | "motorDevices" | "connectMotor" | "runMotor" | "stopMotor">,
+    private readonly api: Pick<LinkHubApi, "motorStatus" | "runMotor" | "stopMotor">,
     private readonly write: (message: string, kind?: "info" | "error") => void,
     private readonly experiment: Pick<ExperimentController, "controlsReady" | "motorLeaseExperimentId" | "requireActive" | "onChange">,
   ) {
     root.innerHTML = `
-      <div class="motor-head"><strong>BLUETOOTH ROTOR MOTOR</strong>
+      <div class="motor-head" data-panel-summary>
         <span data-role="state" role="status">Not connected</span>
-        <button data-role="off" class="motor-off" type="button">Turn off / stop</button></div>
-      <p class="motor-warning">External bench drive. Secure the mechanism and keep clear.
-        Speed is a percentage, not an RPM setpoint.</p>
-      <div class="motor-controls">
-        <label>Bluetooth device <select data-role="device" aria-label="Bluetooth motor device">
-          <option value="">Scan for devices</option></select></label>
-        <button data-role="scan" type="button">Scan</button>
-        <button data-role="connect" type="button">Connect</button>
-        <label>Speed <input data-role="speed" aria-label="Motor speed (%)"
+        <label><span class="motor-speed-label">Speed</span><input data-role="speed" aria-label="Motor speed (%)"
           type="range" min="0" max="100" step="1" value="10">
           <output data-role="speed-value">10%</output></label>
-        <button data-role="on" type="button">Turn on</button>
-      </div>
+        <button data-role="on" type="button" aria-label="Start motor">Start</button>
+        <button data-role="off" class="motor-off" type="button" aria-label="Stop motor">Stop</button></div>
+      <p class="motor-warning">External bench drive. Secure the mechanism and keep clear.
+        Speed is a percentage, not an RPM setpoint.</p>
       <p data-role="experiment-hint" class="motor-experiment-hint">Starting the motor requires a verified experiment snapshot and video check.</p>
-      <small>Uses Bluetooth on the LinkHub server. Connecting leaves the motor off.
+      <small>LinkHub automatically connects when exactly one matching Bluetooth motor is found.
+        Connecting or reconnecting leaves the motor off; press Start explicitly.
         A 2 s lease is renewed every 500 ms while this visible panel owns the motor.
         All speed changes use a server-side smooth profile (5 s full scale).
-        Hiding the tab, closing the panel, or lease expiry ramps down, not an immediate stop.</small>`;
+        Hiding the tab or lease expiry ramps down, not an immediate stop.
+        Collapsing details keeps the visible controls and motor lease active.</small>`;
     const element = <T extends HTMLElement>(role: string): T => {
       const found = root.querySelector<T>(`[data-role="${role}"]`);
       if (!found) throw new Error(`Missing motor element ${role}`);
       return found;
     };
-    this.device = element("device");
-    this.scanButton = element("scan");
-    this.connectButton = element("connect");
     this.speed = element("speed");
     this.speedValue = element("speed-value");
     this.onButton = element("on");
@@ -85,9 +76,6 @@ export class MotorPanel {
       }
       this.render();
     });
-    this.scanButton.addEventListener("click", () => void this.scan());
-    this.connectButton.addEventListener("click", () => void this.connect());
-    this.device.addEventListener("change", () => this.render());
     this.onButton.addEventListener("click", () => void this.turnOn());
     this.offButton.addEventListener("click", () => void this.stop());
     this.speed.addEventListener("input", () => this.render());
@@ -123,27 +111,6 @@ export class MotorPanel {
     window.removeEventListener("keydown", this.escape);
   }
 
-  scan(): Promise<void> {
-    return this.run(async () => {
-      const { devices } = await this.api.motorDevices();
-      const selected = this.device.value;
-      this.device.replaceChildren(new Option(devices.length ? "Select a device" : "No matching devices found", ""));
-      for (const device of devices) {
-        this.device.add(new Option(`${device.name} (${device.id})`, device.id));
-      }
-      this.device.value = selected;
-      this.update(await this.api.motorStatus());
-    });
-  }
-
-  connect(): Promise<void> {
-    const device = this.device.value;
-    return this.run(async () => {
-      if (!device) throw new Error("Select a Bluetooth device first");
-      this.update(await this.api.connectMotor(device));
-    });
-  }
-
   turnOn(): Promise<void> {
     const revision = this.revision;
     return this.run(async () => {
@@ -153,8 +120,8 @@ export class MotorPanel {
       const status = await this.api.motorStatus();
       this.update(status);
       if (!this.opened || document.hidden) throw new Error("Keep the motor panel visible to turn on");
-      if (!status.available || !status.connected || !status.device_id || status.device_id !== this.device.value) {
-        throw new Error("Connect the selected Bluetooth device first");
+      if (!status.available || !status.connected || !status.device_id || !status.control_id) {
+        throw new Error("Wait for LinkHub to connect to the Bluetooth motor");
       }
       if (status.running) throw new Error("Motor is already running; stop it before taking control");
       if (Number(this.speed.value) === 0) throw new Error("Choose a speed above 0%");
@@ -164,6 +131,7 @@ export class MotorPanel {
       }
       this.leaseExperimentId = experimentId;
       this.ownedDevice = status.device_id;
+      this.ownedConnection = status.control_id;
       await this.sendRun(revision, true);
     });
   }
@@ -182,7 +150,7 @@ export class MotorPanel {
 
   private async sendRun(revision: number, initial = false): Promise<void> {
     const started = performance.now();
-    if (revision !== this.revision || !this.ownedDevice) return;
+    if (revision !== this.revision || !this.ownedDevice || !this.ownedConnection) return;
     if (this.leaseExperimentId === null || this.experiment.motorLeaseExperimentId !== this.leaseExperimentId) {
       throw new Error("Experiment changed or ended; motor lease ended");
     }
@@ -192,10 +160,11 @@ export class MotorPanel {
     const speed = Number(this.speed.value);
     if (!Number.isInteger(speed) || speed < 1 || speed > 100) throw new Error("Speed must be 1..100%");
     const direction = this.status?.available ? this.status.direction : "forward";
-    const status = await this.api.runMotor(this.ownedDevice, speed, direction, LEASE_MS);
+    const status = await this.api.runMotor(this.ownedDevice, this.ownedConnection, speed, direction, LEASE_MS);
     this.update(status);
     if (revision !== this.revision) return;
-    if (!status.available || !status.connected || !status.running || status.stopping || status.device_id !== this.ownedDevice) {
+    if (!status.available || !status.connected || !status.running || status.stopping
+      || status.device_id !== this.ownedDevice || status.control_id !== this.ownedConnection) {
       throw new Error("Motor did not confirm the requested running state");
     }
     this.leaseDeadline = started + LEASE_MS;
@@ -209,7 +178,8 @@ export class MotorPanel {
         this.update(status);
         if (!this.ownedDevice) return;
         if (!this.opened || document.hidden || performance.now() >= this.leaseDeadline
-          || !status.available || !status.connected || !status.running || status.stopping || status.device_id !== this.ownedDevice) {
+          || !status.available || !status.connected || !status.running || status.stopping
+          || status.device_id !== this.ownedDevice || status.control_id !== this.ownedConnection) {
           this.ownedDevice = null;
           this.revision += 1;
           this.update(await this.api.stopMotor());
@@ -255,9 +225,20 @@ export class MotorPanel {
   }
 
   private update(status: MotorStatus): void {
+    if (status.available && status.connected && this.status?.available
+      && status.control_id !== this.status.control_id) {
+      this.error = null;
+    }
+    if (this.ownedDevice && status.available
+      && (status.device_id !== this.ownedDevice || status.control_id !== this.ownedConnection)) {
+      this.ownedDevice = null;
+      this.ownedConnection = null;
+      this.leaseDeadline = 0;
+      this.revision += 1;
+    }
     if (!status.available || !status.connected) {
       if (this.status?.available && this.status.connected && status.available) {
-        this.write("Motor: Bluetooth disconnected; motor state is unconfirmed. Reconnect before restarting.", "error");
+        this.write("Motor: Bluetooth disconnected; motor state is unconfirmed. LinkHub will retry connection; explicit Start is required.", "error");
       }
       if (this.ownedDevice) {
         this.ownedDevice = null;
@@ -266,10 +247,6 @@ export class MotorPanel {
       }
     }
     this.status = status;
-    if (status.available && status.device_id && !Array.from(this.device.options).some((option) => option.value === status.device_id)) {
-      this.device.add(new Option(`${status.device ?? "Motor"} (${status.device_id})`, status.device_id));
-    }
-    if (!this.device.value && status.available && status.device_id) this.device.value = status.device_id;
   }
 
   private render(): void {
@@ -283,7 +260,7 @@ export class MotorPanel {
     const disconnected = available && !connected;
     const detail = this.error ?? (available ? status.error : null);
     const stateText = disconnected
-      ? `Disconnected - motor state unconfirmed. Reconnect before restarting.${detail ? ` ${detail}` : ""}`
+      ? `Disconnected - LinkHub is retrying connection; motor state unconfirmed.${detail ? ` ${detail}` : ""}`
       : this.error
       ?? (available ? status.error : null)
       ?? (status?.available === false ? "Motor backend disabled in LinkHub" : !status ? "Loading"
@@ -291,13 +268,14 @@ export class MotorPanel {
         : running ? `ON - ${status.speed_percent}% -> ${status.target_speed_percent}%${this.ownedDevice ? "" : " (another client)"}`
         : connected ? `OFF - ${status.device}` : "Disconnected");
     if (this.state.textContent !== stateText) this.state.textContent = stateText;
+    this.state.title = stateText;
+    this.onButton.title = this.experiment.controlsReady
+      ? "Start the connected motor at the selected speed"
+      : "Start an experiment and wait for snapshot and video checks";
     this.state.classList.toggle("error", disconnected || Boolean(this.error || (available && status.error)));
-    this.scanButton.disabled = !available || busy || running;
-    this.device.disabled = !available || busy || running;
-    this.connectButton.disabled = !available || busy || running || !this.device.value;
     this.experimentHint.hidden = this.experiment.controlsReady;
-    this.onButton.disabled = !this.experiment.controlsReady || !connected || busy || running || Boolean(this.error)
-      || this.device.value !== (available ? status.device_id : null) || Number(this.speed.value) === 0;
+    this.onButton.disabled = !this.experiment.controlsReady || !connected || busy || running
+      || !status?.available || !status.control_id || Number(this.speed.value) === 0;
     this.offButton.disabled = !connected;
     this.speed.disabled = !connected || busy || (running && !this.ownedDevice);
   }

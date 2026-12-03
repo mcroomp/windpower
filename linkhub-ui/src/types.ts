@@ -44,16 +44,12 @@ export interface CsvStatus {
   recent: CsvReading[];
 }
 
-export interface MotorDevice {
-  id: string;
-  name: string;
-}
-
 export type MotorStatus = { available: false } | {
   available: true;
   connected: boolean;
   device: string | null;
   device_id: string | null;
+  control_id: string | null;
   running: boolean;
   speed_percent: number;
   target_speed_percent: number;
@@ -100,7 +96,8 @@ export interface SavedExperiment {
   stopped_at_ns: number;
   end_cursor: string;
   record_count: number;
-  path: string;
+  /** Null when the backend finishes without persisting experiment data. */
+  path: string | null;
 }
 
 export interface CameraVideo {

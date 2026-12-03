@@ -7,7 +7,6 @@ import type {
   JsonObject,
   LinkHubStatus,
   MessageBatch,
-  MotorDevice,
   MotorStatus,
   ParameterResult,
   SavedExperiment,
@@ -128,17 +127,9 @@ export class LinkHubApi {
     return this.request("GET", "/v1/motor", undefined, AbortSignal.timeout(3_000));
   }
 
-  motorDevices(): Promise<{ devices: MotorDevice[] }> {
-    return this.request("GET", "/v1/motor/devices", undefined, AbortSignal.timeout(30_000));
-  }
-
-  connectMotor(deviceId: string): Promise<MotorStatus> {
-    return this.request("POST", "/v1/motor/connect", { device_id: deviceId }, AbortSignal.timeout(30_000));
-  }
-
-  runMotor(deviceId: string, speedPercent: number, direction: "forward" | "reverse", timeoutMs: number): Promise<MotorStatus> {
+  runMotor(deviceId: string, controlId: string, speedPercent: number, direction: "forward" | "reverse", timeoutMs: number): Promise<MotorStatus> {
     return this.request("PUT", "/v1/motor", {
-      device_id: deviceId, speed_percent: speedPercent, direction, timeout_ms: timeoutMs,
+      device_id: deviceId, control_id: controlId, speed_percent: speedPercent, direction, timeout_ms: timeoutMs,
     }, AbortSignal.timeout(3_000));
   }
 

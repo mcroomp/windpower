@@ -41,6 +41,7 @@ export class SwashPanel {
   private readonly dot: HTMLElement;
   private readonly position: HTMLElement;
   private readonly servoValues: HTMLElement;
+  private readonly summaryServos: HTMLElement;
   private readonly motionButtons: HTMLButtonElement[] = [];
   private readonly escape = (event: KeyboardEvent) => {
     if (event.key === "Escape" && this.opened && this.ownsOperation) {
@@ -54,11 +55,11 @@ export class SwashPanel {
     private readonly controller: PassiveController,
     private readonly telemetry: TelemetryStore,
     private readonly write: (message: string, kind?: "info" | "error") => void,
-    private readonly limitsChanged: (limits: SwashLimits) => void,
     private readonly compassActive: () => boolean,
   ) {
     root.innerHTML = `
-      <div class="swash-head"><strong>SWASH CALIBRATION</strong><span data-role="status" role="status">Read-only</span>
+      <div class="swash-head" data-panel-summary><span data-role="status" role="status">Read-only</span>
+        <output data-role="summary-servos" aria-label="Live swash servo outputs">S1/S2/S3 unavailable</output>
         <button data-role="stop" class="swash-stop" type="button">Stop / safe-off</button></div>
       <p class="swash-warning">Servos live when enabled. Secure rotor and swash; keep clear and start small.
         Expanding limits can bind linkages. Updated Lua required (mode 6).</p>
@@ -144,6 +145,7 @@ export class SwashPanel {
     this.dot = element("dot");
     this.position = element("position");
     this.servoValues = element("servos");
+    this.summaryServos = element("summary-servos");
     const presets = element("presets");
     for (const [label, roll, pitch] of [
       ["+ pitch limit", 0, 1], ["- roll limit", -1, 0], ["Center cyclic", 0, 0],
@@ -224,6 +226,10 @@ export class SwashPanel {
           return `S${channel}  ${typeof value === "number" && Number.isFinite(value) ? `${value} us` : "unavailable"}`;
         }).join("\n");
         this.sweepServos.textContent = this.servoValues.textContent;
+        this.summaryServos.textContent = [1, 2, 3].map((channel) => {
+          const value = record.fields[`servo${channel}_raw`];
+          return `S${channel} ${typeof value === "number" && Number.isFinite(value) ? value : "--"}`;
+        }).join(" / ");
       }
     });
     this.unsubscribeGeneration = telemetry.onGeneration(() => {
@@ -300,7 +306,6 @@ export class SwashPanel {
     this.min.value = String(limits.min);
     this.max.value = String(limits.max);
     this.cyclic.value = String(limits.cyclic);
-    this.limitsChanged(limits);
   }
 
   private movePointer(event: PointerEvent): void {
@@ -343,6 +348,9 @@ export class SwashPanel {
       : phase === "idle" ? "Read-only - movement disabled" : `Controller: ${phase}`)
       + (this.controller.swashServoFresh ? "" : " - servo telemetry stale");
     this.status.classList.toggle("error", this.error !== null);
+    this.status.title = this.status.textContent;
+    this.summaryServos.classList.toggle("stale", !this.controller.swashServoFresh);
+    this.summaryServos.title = this.controller.swashServoFresh ? "Live servo PWM (us)" : "STALE - no recent swash outputs";
     this.enable.disabled = this.busy || phase !== "idle" || !ready || !this.loaded
       || !this.secured.checked || !this.controller.swashServoFresh;
     this.stopButton.disabled = !this.ownsOperation && !active;
