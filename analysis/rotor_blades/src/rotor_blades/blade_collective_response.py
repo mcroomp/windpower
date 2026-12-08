@@ -1,7 +1,7 @@
 """Condition per-blade side-view measurements on steady measured motor RPM.
 
-Run with uv run --no-sync --with opencv-python-headless python -m
-analysis.rotor_blades.blade_collective_response <experiment-directory-name>.
+Run with uv run --project analysis/rotor_blades --no-sync python -m
+rotor_blades.blade_collective_response <experiment-directory-name>.
 
 Collective is reconstructed from recorded servo output commands using the
 captured mixer, NOT a measured mechanical blade pitch. Only active hold,
@@ -21,9 +21,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from analysis.rotor_blades.blade_rpm_response import BLADES
-from analysis.rotor_blades.rotor_video import write_image
-from analysis.rotor_blades.video_rpm_alignment import write_rows
+from .blade_rpm_response import BLADES
+from .rotor_video import write_image
+from .video_rpm_alignment import write_rows
 
 
 def read_csv(path: Path) -> list[dict]:

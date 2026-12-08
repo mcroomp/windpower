@@ -1,7 +1,7 @@
 """Clip-specific OpenCV feasibility analysis, not a calibrated blade-tip tracker.
 
-Run with ``uv run --no-sync --with opencv-python-headless python`` followed by
-``-m analysis.rotor_blades.analyze_rotor_blade_video``, the original side-view
+Run with ``uv run --project analysis/rotor_blades --no-sync python`` followed by
+``-m rotor_blades.analyze_rotor_blade_video``, the original side-view
 video path and an output directory.
 Measures raw image x at fixed image rows, at the uppermost cyan root marker
 phase. This is neither a fixed physical blade radius nor the nearest-camera
@@ -18,7 +18,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from analysis.rotor_blades.rotor_video import blade_sections, fixed_phase_events, root_candidates, write_image
+from .rotor_video import blade_sections, fixed_phase_events, root_candidates, write_image
 
 
 def write_evidence(video: Path, output: Path, rows: list[dict], events: list[dict]) -> list[dict]:

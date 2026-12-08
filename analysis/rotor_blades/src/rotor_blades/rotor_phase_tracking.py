@@ -1,7 +1,7 @@
 """Compare telemetry-guided blade passages with an existing video baseline.
 
-Run with uv run --no-sync --with opencv-python-headless python -m
-analysis.rotor_blades.rotor_phase_tracking <video> <baseline-analysis-directory>.
+Run with uv run --project analysis/rotor_blades --no-sync python -m
+rotor_blades.rotor_phase_tracking <video> <baseline-analysis-directory>.
 
 Colored-root excursions independently bracket revolutions. Within each valid
 revolution, integrated motor RPM supplies phase progression; the observed
@@ -22,9 +22,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from analysis.rotor_blades.blade_rpm_response import BLADES, correlate_events, draw_curves, draw_response, fit_blade_curve
-from analysis.rotor_blades.rotor_video import DECEMBER_SIDE_VIEW, ORIGINAL_SIDE_VIEW, ViewGeometry, blade_sections, measure_event, measure_root_reference, root_candidates, root_in_column, write_image
-from analysis.rotor_blades.video_rpm_alignment import RpmIntegral, write_rows
+from .blade_rpm_response import BLADES, correlate_events, draw_curves, draw_response, fit_blade_curve
+from .rotor_video import DECEMBER_SIDE_VIEW, ORIGINAL_SIDE_VIEW, ViewGeometry, blade_sections, measure_event, measure_root_reference, root_candidates, root_in_column, write_image
+from .video_rpm_alignment import RpmIntegral, write_rows
 
 
 SLOTS = (("blue", "blue"), ("yellow", "yellow_after_blue"), ("red", "red"), ("yellow", "yellow_after_red"))

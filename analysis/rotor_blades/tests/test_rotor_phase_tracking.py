@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 
-from analysis.rotor_blades.rotor_phase_tracking import anchored_phase, fit_marker_phase
-from analysis.rotor_blades.rotor_video import DECEMBER_SIDE_VIEW, connector_visits
-from analysis.rotor_blades.video_rpm_alignment import RpmIntegral
+from rotor_blades.rotor_phase_tracking import anchored_phase, fit_marker_phase
+from rotor_blades.rotor_video import DECEMBER_SIDE_VIEW, connector_visits
+from rotor_blades.video_rpm_alignment import RpmIntegral
 
 
 def test_motor_phase_is_locally_anchored_without_extrapolation_or_stop_turns() -> None:

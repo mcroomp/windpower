@@ -1,4 +1,4 @@
-from analysis.rotor_blades.blade_collective_response import associate_collective, steady_rpm_bands
+from rotor_blades.blade_collective_response import associate_collective, steady_rpm_bands
 
 
 def test_steady_rpm_windows_require_duration_and_ten_rotations() -> None:

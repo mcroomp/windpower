@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from analysis.rotor_blades.video_rpm_alignment import RpmIntegral, fit_sync, read_rpm_export
+from rotor_blades.video_rpm_alignment import RpmIntegral, fit_sync, read_rpm_export
 
 
 def test_rpm_integral_integrates_ramps_between_samples() -> None:

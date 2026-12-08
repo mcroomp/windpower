@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from analysis.rotor_blades.blade_rpm_response import correlate_events, fit_blade_curve
-from analysis.rotor_blades.video_rpm_alignment import RpmIntegral
+from rotor_blades.blade_rpm_response import correlate_events, fit_blade_curve
+from rotor_blades.video_rpm_alignment import RpmIntegral
 
 
 def test_blade_rpm_uses_centered_time_weighted_motor_speed_and_conversion() -> None:

@@ -24,6 +24,7 @@
     "build",
     "dist",
     "rawes.egg-info",
+    "analysis/rotor_blades",
     "simulation/logs",
     "tmp"
   ],

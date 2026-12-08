@@ -1,6 +1,6 @@
 import pytest
 
-from analysis.rotor_blades.blade_speed_dispersion import complete_cycles
+from rotor_blades.blade_speed_dispersion import complete_cycles
 
 
 def phase_events() -> list[dict]:

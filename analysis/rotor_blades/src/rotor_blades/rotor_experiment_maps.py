@@ -1,9 +1,9 @@
 """Prepare side-camera experiments for the validated phase-guided tracker.
 
-Run with uv run --no-sync --with opencv-python-headless python -m
-analysis.rotor_blades.rotor_experiment_maps <experiment-directory-name>.
+Run with uv run --project analysis/rotor_blades --no-sync python -m
+rotor_blades.rotor_experiment_maps <experiment-directory-name>.
 
-Consumes verified compact telemetry from analysis.rotor_blades.experiment_inventory and
+Consumes verified compact telemetry from rotor_blades.experiment_inventory and
 camera-specific frame features. Broad timing search tolerates unknown camera
 epochs and incomplete/manual turns. Refinement uses only independently counted
 single turns consistent with measured RPM. Timing is a fitted signal offset,
@@ -19,9 +19,9 @@ from pathlib import Path
 
 import numpy as np
 
-from analysis.rotor_blades.rotor_phase_tracking import scan_video
-from analysis.rotor_blades.rotor_video import DECEMBER_SIDE_VIEW, connector_visits, fixed_phase_events
-from analysis.rotor_blades.video_rpm_alignment import RpmIntegral, fit_sync, write_rows
+from .rotor_phase_tracking import scan_video
+from .rotor_video import DECEMBER_SIDE_VIEW, connector_visits, fixed_phase_events
+from .video_rpm_alignment import RpmIntegral, fit_sync, write_rows
 
 
 def fit_recorded_sync(trace: RpmIntegral, anchors: np.ndarray, ratio: float) -> dict:
@@ -129,7 +129,7 @@ def main() -> None:
         for time, rpm in zip(trace.time, trace.rpm)
     ])
     print(json.dumps({key: value for key, value in alignment.items() if key != "timing_search"}, indent=2), flush=True)
-    subprocess.run([sys.executable, "-m", "analysis.rotor_blades.rotor_phase_tracking", str(video), str(directory),
+    subprocess.run([sys.executable, "-m", "rotor_blades.rotor_phase_tracking", str(video), str(directory),
                     "--camera", "december-side", "--features", str(directory / "frame_features.jsonl")], check=True)
 
 

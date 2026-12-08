@@ -1,7 +1,7 @@
 """Read-only inventory of the six December camera experiments.
 
-Run with ``uv run --no-sync --with opencv-python-headless python
--m analysis.rotor_blades.experiment_inventory``. All generated files go below
+Run with ``uv run --project analysis/rotor_blades --no-sync python
+-m rotor_blades.experiment_inventory``. All generated files go below
 videoanalysis\\inventory; original exports are never rewritten.
 """
 

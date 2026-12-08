@@ -1,7 +1,7 @@
 """Count rotor revolutions independently of precision position-fit acceptance.
 
-Run with uv run --no-sync --with opencv-python-headless python -m
-analysis.rotor_blades.analyze_rotor_coverage <video> <events.json>.
+Run with uv run --project analysis/rotor_blades --no-sync python -m
+rotor_blades.analyze_rotor_coverage <video> <events.json>.
 The counting signal is a full colored-connector excursion through the upper
 sector, not acceptance of its sub-frame quadratic phase or blade position fit.
 """
@@ -16,7 +16,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from analysis.rotor_blades.rotor_video import connector_visits, root_candidates, write_image
+from .rotor_video import connector_visits, root_candidates, write_image
 
 
 def capture_coverage(visits: dict, events: list[dict]) -> list[dict]:

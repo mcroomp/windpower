@@ -5,7 +5,7 @@ import html
 import json
 from pathlib import Path
 
-from analysis.rotor_blades.blade_rpm_response import BLADES
+from .blade_rpm_response import BLADES
 
 
 ROOT = Path("videoanalysis")
@@ -232,10 +232,10 @@ or fixed-phase blade events were found. Duration alone does not make a four-blad
 <section><h2>Reproduction and exports</h2><p>
 """ + link(ROOT / "inventory" / "inventory.json", "Complete saved-file inventory") + " | " + link(ROOT / "inventory" / "videos.csv", "All video timing metadata") + """
 </p><p>Reusable analysis modules are in the repository's analysis package. From the repository root:</p>
-<pre>uv run --no-sync --with opencv-python-headless python -m analysis.rotor_blades.rotor_experiment_maps &lt;December-experiment-name&gt;
-uv run --no-sync --with opencv-python-headless python -m analysis.rotor_blades.rotor_measurement_validation &lt;side-video-path&gt; &lt;analysis-directory&gt; --camera december-side
-uv run --no-sync --with opencv-python-headless python -m analysis.rotor_blades.blade_collective_response &lt;December-experiment-name&gt;
-uv run --no-sync --with opencv-python-headless python -m analysis.rotor_blades.rotor_study_report</pre>
+<pre>uv run --project analysis/rotor_blades --no-sync python -m rotor_blades.rotor_experiment_maps &lt;December-experiment-name&gt;
+uv run --project analysis/rotor_blades --no-sync python -m rotor_blades.rotor_measurement_validation &lt;side-video-path&gt; &lt;analysis-directory&gt; --camera december-side
+uv run --project analysis/rotor_blades --no-sync python -m rotor_blades.blade_collective_response &lt;December-experiment-name&gt;
+uv run --project analysis/rotor_blades --no-sync python -m rotor_blades.rotor_study_report</pre>
 <p>Paths and exact flags for the original baseline and synchronization are documented in the corresponding module docstrings.
 Per-event raw measurements, rejected proposals, inconsistent motor-turn flags, threshold failures and collective exclusions remain in CSV/JSON.
 There is no smoothing of raw RPM glitches, no discarded yaw interval and no fabricated four-blade completion.</p></section>

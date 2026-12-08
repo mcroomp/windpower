@@ -13,8 +13,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from analysis.rotor_blades.rotor_video import DECEMBER_SIDE_VIEW, ORIGINAL_SIDE_VIEW, blade_sections, measure_event
-from analysis.rotor_blades.video_rpm_alignment import write_rows
+from .rotor_video import DECEMBER_SIDE_VIEW, ORIGINAL_SIDE_VIEW, blade_sections, measure_event
+from .video_rpm_alignment import write_rows
 
 
 VARIANTS = ((200, 25), (215, 35), (230, 45))

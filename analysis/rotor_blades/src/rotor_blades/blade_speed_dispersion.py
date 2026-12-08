@@ -1,7 +1,7 @@
 """Relate fixed-row blade measurements to video-derived rotor speed.
 
-Run: uv run --no-sync --with opencv-python-headless python -m
-analysis.rotor_blades.blade_speed_dispersion <path-to-events.json>
+Run: uv run --project analysis/rotor_blades --no-sync python -m
+rotor_blades.blade_speed_dispersion <path-to-events.json>
 
 Consumes the phase-event export from the side-view OpenCV investigation.
 Only complete, regularly spaced red/yellow/blue/yellow cycles are used.

@@ -1,7 +1,7 @@
 """Plot identified blades' absolute image-x positions against recorded rotor RPM.
 
-Run with uv run --no-sync --with opencv-python-headless python -m
-analysis.rotor_blades.blade_rpm_response <video-analysis-directory>.
+Run with uv run --project analysis/rotor_blades --no-sync python -m
+rotor_blades.blade_rpm_response <video-analysis-directory>.
 
 Consumes events.json and the saved RPM-alignment exports. RPM is time-averaged
 over 0.30 seconds centered on each blade observation, without extrapolation.
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-from analysis.rotor_blades.video_rpm_alignment import RpmIntegral, write_rows
+from .video_rpm_alignment import RpmIntegral, write_rows
 
 
 BLADES = {

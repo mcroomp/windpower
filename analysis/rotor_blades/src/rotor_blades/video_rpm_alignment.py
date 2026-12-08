@@ -1,7 +1,7 @@
 """Align a saved experiment's measured motor RPM with visible rotor passages.
 
-Run with uv run --no-sync --with opencv-python-headless python -m
-analysis.rotor_blades.video_rpm_alignment <mavlog.json> <video-analysis-directory>.
+Run with uv run --project analysis/rotor_blades --no-sync python -m
+rotor_blades.video_rpm_alignment <mavlog.json> <video-analysis-directory>.
 Supply --measured-ratio with the measured motor-turns/visible-rotor-turn ratio.
 
 RPM messages have no vehicle timestamp: the fitted offset uses journal receipt
