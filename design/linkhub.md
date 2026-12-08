@@ -419,6 +419,45 @@ time advanced by a monotonic timer rather than subtracting the browser clock.
 Camera status includes `now_ns` so video freshness checks use the same clock as
 server upload timestamps.
 
+#### Vehicle event timestamps
+
+LinkHub sends `TIMESYNC` requests once per second after discovering the vehicle.
+Replies must match the pending request and the selected autopilot's system and
+component IDs. Exchanges use host monotonic time, not the operating-system clock.
+Responses with round trips above 250 milliseconds are discarded. After three
+consistent samples, the lowest-round-trip sample in a ten-second window maps
+vehicle boot timestamps to host monotonic time; the existing NTP UTC anchor then
+maps that event instant to UTC. The mapping is refreshed rather than extrapolating
+a long-lived oscillator-drift estimate.
+
+Each received journal record and telemetry API record carries `event_time`:
+`time_ns`, `quality`, `clock_epoch`, `round_trip_ns`, and `sync_age_ns`.
+The original `ingest_time_ns` / `received_time_ns`, vehicle fields, and journal
+ordering remain unchanged. The saved experiment export retains this metadata;
+`query show --json` exposes it as `_event_time`.
+`clock_epoch` counts vehicle-clock discontinuities within a connection; combine
+it with the record's `sim_clock.epoch` to distinguish reconnects.
+
+Only `quality=synchronized` identifies vehicle-derived UTC. Other qualities
+explicitly identify receive-time fallback: no source timestamp, acquiring,
+stale (no accepted exchange for five seconds), no NTP UTC anchor, or clock
+discontinuity. Timestamp-less messages such as `PID_TUNING` and `STATUSTEXT`
+remain receive-timed. Supported boot timestamps are `time_boot_ms` and
+`time_usec` in `SERVO_OUTPUT_RAW`, `DEBUG_FLOAT_ARRAY`, and `DEBUG_VECT`;
+32-bit boot counters are unwrapped relative to the synchronization samples.
+Other `time_usec` fields are not assumed to be boot timestamps.
+
+Reconnects discard the mapping. Backward boot time or inconsistent clock advance
+starts a new vehicle-clock epoch and requires reacquisition. Accelerated/paused
+SITL clocks fail the same consistency checks; synchronized UTC is only meaningful
+for approximately real-time clocks. Event times implausibly ahead of receipt or
+more than ten seconds behind it are receive-timed instead.
+
+Round trip and sample age are diagnostics, not guaranteed error bounds.
+Asymmetric link delays, source timestamp resolution, NTP error, and oscillator
+drift limit accuracy. NTP synchronization retains the acceptance and holdover
+semantics described above; this feature does not strengthen NTP accuracy claims.
+
 #### Vehicle snapshot
 
 Start then captures the vehicle configuration in the background:

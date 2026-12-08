@@ -167,6 +167,7 @@ pub struct AppendResult {
 enum Command {
     Append {
         payload: RecordPayload,
+        event_time: Option<crate::vehicle_clock::EventTime>,
         ingest_time_ns: u64,
         correlation_id: Option<Uuid>,
         time_boot_ms: Option<u64>,
@@ -258,7 +259,7 @@ impl JournalHandle {
         correlation_id: Option<Uuid>,
     ) -> Result<u64, JournalError> {
         Ok(self
-            .append_record(payload, correlation_id, None, self.now_ns())
+            .append_record(payload, correlation_id, None, self.now_ns(), None)
             .await?
             .sequence)
     }
@@ -270,7 +271,13 @@ impl JournalHandle {
         time_boot_ms: u64,
     ) -> Result<u64, JournalError> {
         Ok(self
-            .append_record(payload, correlation_id, Some(time_boot_ms), self.now_ns())
+            .append_record(
+                payload,
+                correlation_id,
+                Some(time_boot_ms),
+                self.now_ns(),
+                None,
+            )
             .await?
             .sequence)
     }
@@ -280,6 +287,7 @@ impl JournalHandle {
         frame: MavlinkFrame,
         received_time_ns: u64,
         time_boot_ms: Option<u64>,
+        event_time: Option<crate::vehicle_clock::EventTime>,
     ) -> Result<u64, JournalError> {
         Ok(self
             .append_record(
@@ -287,6 +295,7 @@ impl JournalHandle {
                 None,
                 time_boot_ms,
                 received_time_ns,
+                event_time,
             )
             .await?
             .sequence)
@@ -307,11 +316,13 @@ impl JournalHandle {
         correlation_id: Option<Uuid>,
         time_boot_ms: Option<u64>,
         ingest_time_ns: u64,
+        event_time: Option<crate::vehicle_clock::EventTime>,
     ) -> Result<AppendResult, JournalError> {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(Command::Append {
                 payload,
+                event_time,
                 ingest_time_ns,
                 correlation_id,
                 time_boot_ms,
@@ -335,6 +346,7 @@ impl JournalHandle {
             correlation_id,
             None,
             self.now_ns(),
+            None,
         )
         .await
     }
@@ -450,6 +462,7 @@ async fn run_journal(
                 match command {
                     Command::Append {
                         payload,
+                        event_time,
                         ingest_time_ns,
                         correlation_id,
                         time_boot_ms,
@@ -488,13 +501,14 @@ async fn run_journal(
                             _ => sim_clock,
                         };
                         sim_clock = record_clock;
-                        let record = JournalRecord::new(
+                        let mut record = JournalRecord::new(
                             sequence,
                             ingest_time_ns,
                             correlation_id,
                             record_clock,
                             payload,
                         );
+                        record.event_time = event_time;
                         pending_bytes += estimated_size(&record);
                         pending.push(record.clone());
                         let _ = live.send(Arc::new(record));
@@ -777,12 +791,19 @@ mod tests {
         let temp = TempDir::new().expect("temp directory");
         let config = JournalConfig::for_directory(temp.path(), Uuid::new_v4());
         let (journal, task) = JournalHandle::start(config.clone()).await.expect("journal");
+        let event_time = crate::vehicle_clock::EventTime {
+            time_ns: 123_400_000,
+            quality: crate::vehicle_clock::TimeQuality::Synchronized,
+            clock_epoch: 0,
+            round_trip_ns: Some(1_000_000),
+            sync_age_ns: Some(10_000_000),
+        };
         journal
-            .append_received_frame(frame(), 123_456_789, Some(250))
+            .append_received_frame(frame(), 123_456_789, Some(250), Some(event_time))
             .await
             .expect("stamped frame");
         journal
-            .append_received_frame(frame(), 123_456_999, None)
+            .append_received_frame(frame(), 123_456_999, None, None)
             .await
             .expect("unstamped frame");
         let records = journal.records_after(0).await.expect("live records");
@@ -795,6 +816,11 @@ mod tests {
             Some(SimTimeQuality::LastObserved)
         );
         assert_eq!(records[0].to_api_value()["ingest_time_ns"], 123_456_789_u64);
+        assert_eq!(records[0].event_time, Some(event_time));
+        assert_eq!(
+            records[0].to_api_value()["event_time"]["time_ns"],
+            123_400_000_u64
+        );
         journal.shutdown().await.expect("shutdown");
         task.await.expect("journal task");
         let (journal, task) = JournalHandle::start(config)

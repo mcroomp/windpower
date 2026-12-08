@@ -1014,6 +1014,7 @@ fn encode_telemetry_record(record: &JournalRecord) -> Option<Value> {
     Some(json!({
         "received_time": record.ingest_time_ns.to_string(),
         "received_time_ns": record.ingest_time_ns,
+        "event_time": record.event_time,
         "direction": frame.direction,
         "system_id": frame.system_id,
         "component_id": frame.component_id,

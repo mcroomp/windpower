@@ -8,10 +8,12 @@ from linkhub_client import (
     DiagnosticEvent,
     DiagnosticLevel,
     DiagnosticRecord,
+    EventTime,
     LinkHubClient,
     LinkHubError,
     SimClock,
     SimTimeQuality,
+    TelemetryRecord,
 )
 from linkhub_client.messages import (
     CommandAck,
@@ -43,6 +45,41 @@ _CLOCK_DICT = {
     "time_boot_ms": 12_345,
     "quality": "last_observed",
 }
+
+
+def test_telemetry_record_preserves_recorded_event_time() -> None:
+    event_time = {
+        "time_ns": 123_000_000,
+        "quality": "synchronized",
+        "clock_epoch": 2,
+        "round_trip_ns": 1_000_000,
+        "sync_age_ns": 10_000_000,
+    }
+    value = {
+        "received_time": "123100000",
+        "received_time_ns": 123_100_000,
+        "direction": "rx",
+        "system_id": 1,
+        "component_id": 1,
+        "message": "ATTITUDE",
+        "fields": {"time_boot_ms": 100},
+        "cursor": "v1:12",
+        "sim_clock": _CLOCK_DICT,
+        "event_time": event_time,
+    }
+
+    record = TelemetryRecord.from_dict(value)
+
+    assert record.event_time == EventTime(
+        time_ns=123_000_000,
+        quality="synchronized",
+        clock_epoch=2,
+        round_trip_ns=1_000_000,
+        sync_age_ns=10_000_000,
+    )
+    assert record.to_dict()["event_time"] == event_time
+    assert record.received_time_ns == 123_100_000
+    assert TelemetryRecord.from_dict({**value, "event_time": None}).event_time is None
 
 
 def test_client_waits_for_mavlink_heartbeat_before_connecting(

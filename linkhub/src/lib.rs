@@ -16,3 +16,4 @@ pub mod records;
 pub mod tls;
 pub mod transfer;
 pub mod udp;
+pub mod vehicle_clock;

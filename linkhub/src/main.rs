@@ -313,10 +313,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let journal_result = journal.shutdown().await;
             let journal_task_result = journal_task.await;
             server_result?;
-            if let Err(error) = link_result {
-                if !error.is_cancelled() {
-                    return Err(error.into());
-                }
+            if let Err(error) = link_result
+                && !error.is_cancelled()
+            {
+                return Err(error.into());
             }
             motor_result?;
             cleanup_result?;
