@@ -17,6 +17,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+rotor-analysis = [
+    "numpy",
+    "opencv-python-headless",
+]
 simulation = [
     "dynbem==0.8.0",
     "imageio",

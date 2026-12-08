@@ -7,9 +7,13 @@ They never connect to hardware or query a live LinkHub journal.
 
 ## Setup and inputs
 
-Run from the repository root. Provision the normal scientific environment with
-`uv sync --dev --extra simulation`. Commands below supply the optional OpenCV
-dependency with `uv run --no-sync --with opencv-python-headless python`.
+Run from the repository root. Install this toolchain's declared dependencies with
+`uv sync --dev --extra rotor-analysis`. Add `--extra simulation` if you also need
+the rest of the scientific stack. The `rotor-analysis` extra owns NumPy and
+headless OpenCV; these are not undeclared transient dependencies.
+After syncing, commands can use `uv run --no-sync python`. The explicit
+`--with opencv-python-headless` in the historical commands below is redundant
+when the extra is installed.
 The inventory additionally requires `ffprobe` on PATH.
 
 Source recordings and MAVLink exports stay in local `experiments/` folders;
@@ -136,6 +140,13 @@ Those eligibility exports came from the full-decode investigation, not from
 the rotating-video batch mapper; the report fails if expected inputs are absent.
 
 ## Focused validation
+
+CI installs both `simulation` and `rotor-analysis` extras before its
+repository-wide lint and unit/simtest jobs. To reproduce its lint gate locally,
+run `uv sync --locked --dev --extra simulation --extra rotor-analysis`, followed
+by `uv run --no-sync python -m pytest tests/lint --run-lint -m lint -v`.
+Do not validate missing dependencies only through `uv run --with`: its temporary
+environment can hide imports missing from the declared CI environment.
 
 ```powershell
 uv run --no-sync ruff check analysis\rotor_blades tests\unit\test_blade_collective_response.py tests\unit\test_blade_rpm_response.py tests\unit\test_blade_speed_dispersion.py tests\unit\test_rotor_phase_tracking.py tests\unit\test_video_rpm_alignment.py
