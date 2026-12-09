@@ -3,10 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 import { ExperimentController, formatElapsed } from "../src/experiment";
 import { MavModeFlag } from "../src/generated/protocol";
 import type { PassivePhase } from "../src/passive";
-import type { CameraStatus, DiagnosticBatch, ExperimentInfo, LinkHubStatus, MessageRecord, MotorStatus } from "../src/types";
+import type { CameraStatus, DiagnosticBatch, ExperimentInfo, LinkHubStatus, MessageRecord } from "../src/types";
 
 const INFO: ExperimentInfo = {
-  id: "e1", name: "Spin", description: "", run_id: "r1", started_at_ns: 0, start_cursor: "v1:1", directory: "x",
+  id: "e1", stopping: false, name: "Spin", description: "", run_id: "r1", started_at_ns: 0, start_cursor: "v1:1", directory: "x",
   telemetry_profile: "wifi",
   elapsed_ns: 0,
   clock_sync: { state: "synchronized", server: "ntp.test:123", offset_ns: 440_000_000, round_trip_ns: 20_000_000, stratum: 2, synchronized_at_ns: 0 },
@@ -34,20 +34,11 @@ function cameraStatus(devices: string[] = [], chunks = 0): CameraStatus {
   };
 }
 
-function motor(speed: number, stopping = false): Extract<MotorStatus, { available: true }> {
-  return {
-    available: true, connected: true, device: "BLDC", device_id: "m1", control_id: "control-1",
-    running: speed > 0 && !stopping, stopping, speed_percent: speed, target_speed_percent: 0,
-    direction: "forward", command_expires_in_ms: null, error: null,
-  };
-}
-
 function setup(rotorRpmAfterSleeps: number[]) {
   const calls: string[] = [];
   let clock = 0;
   let sleeps = 0;
   let active: ExperimentInfo | null = INFO;
-  const motorSequence = [motor(40), motor(20, true), motor(0)];
   let listener: (record: MessageRecord) => void = () => undefined;
   const feedRpm = (value: number) => listener({
     message: "NAMED_VALUE_FLOAT", direction: "rx", system_id: 1, component_id: 1,
@@ -64,13 +55,10 @@ function setup(rotorRpmAfterSleeps: number[]) {
       active = null;
       return { experiment, stopped_at_ns: 1, end_cursor: "v1:9", record_count: 5, path: "x/mavlog.json" };
     }),
-    motorStatus: vi.fn(async () => {
-      calls.push("motor-status");
-      return motorSequence.shift() ?? motor(0);
-    }),
-    stopMotor: vi.fn(async () => {
-      calls.push("motor-stop");
-      return motorSequence.shift() ?? motor(0);
+    prepareExperimentStop: vi.fn(async (_id: string) => {
+      calls.push("prepare-stop");
+      active = { ...active!, stopping: true };
+      return active;
     }),
     status: vi.fn(async () => ({ base_mode: MavModeFlag.SAFETY_ARMED }) as LinkHubStatus),
     markExperiment: vi.fn(async (label: string) => ({ label, cursor: "v1:5", elapsed_s: 75 })),
@@ -87,7 +75,6 @@ function setup(rotorRpmAfterSleeps: number[]) {
     write,
     {
       pollMs: 100,
-      motorStopTimeoutMs: 1_000,
       spinDownTimeoutMs: 1_000,
       recordingTimeoutMs: 1_000,
       now: () => clock,
@@ -135,13 +122,12 @@ describe("experiment controller", () => {
   });
 
   it("ramps the motor down, waits for the rotor to stop, then safe-offs and saves", async () => {
-    // The motor poll consumes the first sleep; the rotor reports stopped after the fourth.
     const { controller, calls, feedRpm } = setup([90, 90, 40, 0.5]);
     await controller.refresh();
     feedRpm(120);
     const saved = await controller.stop();
     expect(saved.record_count).toBe(5);
-    expect(calls).toEqual(["motor-status", "motor-stop", "motor-status", "safe-off", "save"]);
+    expect(calls).toEqual(["prepare-stop", "safe-off", "save"]);
     expect(controller.active).toBeNull();
     expect(controller.stage).toBe("idle");
   });
@@ -153,15 +139,47 @@ describe("experiment controller", () => {
     await expect(controller.stop()).rejects.toThrow("Rotor still turning");
     expect(passive.stop).not.toHaveBeenCalled();
     expect(api.stopExperiment).not.toHaveBeenCalled();
-    expect(controller.running).toBe(true);
+    expect(controller.running).toBe(false);
+    expect(controller.stage).toBe("stop-failed");
+    await controller.refresh();
+    expect(controller.controlsReady).toBe(false);
+    await expect(controller.requireActive("Motor start")).rejects.toThrow("start an experiment first");
+    feedRpm(0);
+    await controller.stop();
+    expect(api.stopExperiment).toHaveBeenCalledWith(INFO.id);
+    expect(controller.stage).toBe("idle");
+  });
+
+  it("restores a server shutdown latch after reload without allowing motor starts", async () => {
+    const { controller, api } = setup([]);
+    api.experiment.mockResolvedValue({ ...INFO, stopping: true });
+    await controller.refresh();
+    expect(controller.running).toBe(false);
+    expect(controller.stage).toBe("stop-failed");
+    expect(controller.motorLeaseExperimentId).toBeNull();
+    await expect(controller.requireActive("Motor start")).rejects.toThrow("refused");
+    await controller.stop();
+    expect(api.prepareExperimentStop).toHaveBeenCalledWith(INFO.id);
+    expect(api.stopExperiment).toHaveBeenCalledWith(INFO.id);
+  });
+
+  it("keeps a failed server motor stop locked and does not disarm or save", async () => {
+    const { controller, api, passive } = setup([]);
+    api.prepareExperimentStop.mockImplementation(async () => {
+      api.experiment.mockResolvedValue({ ...INFO, stopping: true });
+      throw new Error("Bluetooth motor state is unconfirmed");
+    });
+    await controller.refresh();
+    await expect(controller.stop()).rejects.toThrow("unconfirmed");
+    expect(controller.running).toBe(false);
+    expect(controller.stage).toBe("stop-failed");
+    expect(passive.stop).not.toHaveBeenCalled();
+    expect(api.stopExperiment).not.toHaveBeenCalled();
   });
 
   it("saves without hardware commands when no motor or vehicle has connected", async () => {
     const { controller, api, passive, calls } = setup([]);
     passive.phase = "idle";
-    api.motorStatus.mockResolvedValue({
-      ...motor(0), connected: false, device: null, device_id: null,
-    });
     api.status.mockResolvedValue({
       connected: false, ready: false, base_mode: "", received_messages: 0,
     } as LinkHubStatus);
@@ -169,9 +187,9 @@ describe("experiment controller", () => {
 
     await controller.stop();
 
-    expect(api.stopMotor).not.toHaveBeenCalled();
+    expect(api.prepareExperimentStop).toHaveBeenCalledWith(INFO.id);
     expect(passive.stop).not.toHaveBeenCalled();
-    expect(calls).toEqual(["save"]);
+    expect(calls).toEqual(["prepare-stop", "save"]);
     expect(controller.active).toBeNull();
     expect(controller.stage).toBe("idle");
   });

@@ -47,6 +47,7 @@ pub struct AppState {
     operations: Option<MavlinkOperations>,
     motor: Option<MotorHandle>,
     experiments: Option<Arc<ExperimentStore>>,
+    motor_experiment_operation: Arc<tokio::sync::Mutex<()>>,
     camera: Option<CameraConfig>,
     csv: Option<Arc<CsvStore>>,
 }
@@ -153,6 +154,12 @@ impl IntoResponse for ApiError {
             }
             Self::Experiment(ExperimentError::NotRunning) => {
                 (StatusCode::CONFLICT, "experiment_not_running")
+            }
+            Self::Experiment(ExperimentError::Changed) => {
+                (StatusCode::CONFLICT, "experiment_changed")
+            }
+            Self::Experiment(ExperimentError::Stopping) => {
+                (StatusCode::CONFLICT, "experiment_stopping")
             }
             Self::Experiment(ExperimentError::InvalidVideo(_)) => {
                 (StatusCode::BAD_REQUEST, "invalid_video")
@@ -311,6 +318,10 @@ pub fn router_with_motor_and_static(
             axum::routing::post(start_experiment),
         )
         .route("/v1/experiment/stop", axum::routing::post(stop_experiment))
+        .route(
+            "/v1/experiment/prepare-stop",
+            axum::routing::post(prepare_experiment_stop),
+        )
         .route("/v1/experiment/mark", axum::routing::post(mark_experiment))
         .route("/v1/camera", get(camera_status))
         .route("/v1/camera/{stream}/preview", get(camera_preview))
@@ -336,6 +347,7 @@ pub fn router_with_motor_and_static(
             operations,
             motor,
             experiments,
+            motor_experiment_operation: Arc::new(tokio::sync::Mutex::new(())),
             camera,
         }));
     let router = match static_dir {
@@ -1495,6 +1507,7 @@ async fn motor_status(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 #[derive(Debug, Deserialize)]
 struct SetMotorRequest {
+    experiment_id: Uuid,
     device_id: String,
     control_id: String,
     speed_percent: u8,
@@ -1506,6 +1519,16 @@ async fn set_motor(
     State(state): State<Arc<AppState>>,
     Json(request): Json<SetMotorRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let _operation = state.motor_experiment_operation.lock().await;
+    let active = require_experiments(&state)?
+        .active()
+        .ok_or(ExperimentError::NotRunning)?;
+    if active.id != request.experiment_id {
+        return Err(ExperimentError::Changed.into());
+    }
+    if active.stopping {
+        return Err(ExperimentError::Stopping.into());
+    }
     let motor = require_motor(&state)?;
     motor
         .set_running(
@@ -1548,6 +1571,7 @@ async fn start_experiment(
     State(state): State<Arc<AppState>>,
     Json(request): Json<StartExperimentRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let _operation = state.motor_experiment_operation.lock().await;
     let active = require_experiments(&state)?
         .start(
             &request.name,
@@ -1572,11 +1596,56 @@ async fn mark_experiment(
     ))
 }
 
-async fn stop_experiment(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let saved = require_experiments(&state)?.stop().await?;
-    Ok(Json(
-        serde_json::to_value(saved).expect("saved experiment is serializable"),
-    ))
+#[derive(Debug, Deserialize)]
+struct StopExperimentRequest {
+    experiment_id: Uuid,
+}
+
+async fn stop_experiment_motor(state: &AppState, id: Uuid) -> Result<(), ApiError> {
+    require_experiments(state)?.begin_stopping(id)?;
+    if let Some(motor) = &state.motor {
+        let status = motor.status();
+        if status.connected {
+            motor.stop().await?;
+        } else if status.running || status.stopping || status.speed_percent > 0 {
+            return Err(ApiError::Conflict(
+                "Motor state is unconfirmed; experiment remains stopping".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_experiment_stop(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<StopExperimentRequest>,
+) -> Result<Json<Value>, ApiError> {
+    // Dropping an HTTP request must not cancel an accepted shutdown.
+    tokio::spawn(async move {
+        let _operation = state.motor_experiment_operation.lock().await;
+        stop_experiment_motor(&state, request.experiment_id).await?;
+        Ok(Json(
+            json!({ "active": require_experiments(&state)?.active() }),
+        ))
+    })
+    .await
+    .map_err(|error| ApiError::Conflict(format!("Experiment shutdown task failed: {error}")))?
+}
+
+async fn stop_experiment(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<StopExperimentRequest>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::spawn(async move {
+        let _operation = state.motor_experiment_operation.lock().await;
+        stop_experiment_motor(&state, request.experiment_id).await?;
+        let saved = require_experiments(&state)?.stop().await?;
+        Ok(Json(
+            serde_json::to_value(saved).expect("saved experiment is serializable"),
+        ))
+    })
+    .await
+    .map_err(|error| ApiError::Conflict(format!("Experiment shutdown task failed: {error}")))?
 }
 
 fn require_experiments(state: &AppState) -> Result<&ExperimentStore, ApiError> {

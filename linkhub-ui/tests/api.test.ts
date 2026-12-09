@@ -90,9 +90,10 @@ describe("typed wire contract", () => {
     const fetchMock = stubFetch({ available: true });
     const api = new LinkHubApi();
     await api.motorStatus();
-    await api.runMotor("motor-2", "connection-2", 15, "forward", 2000);
+    await api.runMotor("motor-2", "connection-2", 15, "forward", 2000, "experiment-2");
     expect(requestBody(fetchMock)).toEqual({
       device_id: "motor-2", control_id: "connection-2", speed_percent: 15, direction: "forward", timeout_ms: 2000,
+      experiment_id: "experiment-2",
     });
     await api.stopMotor();
     expect(fetchMock.mock.calls.map(([url, init]) => [url, init.method])).toEqual([

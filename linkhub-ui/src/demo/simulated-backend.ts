@@ -160,7 +160,9 @@ export class SimulatedBackend {
   }
 
   private requireChecks(): void {
-    if (this.requireExperiment().snapshot.state !== "complete") {
+    const active = this.requireExperiment();
+    if (active.stopping) throw new DemoRequestError("Experiment is stopping; motor starts and renewals are locked", 409);
+    if (active.snapshot.state !== "complete") {
       throw new DemoRequestError("Simulated snapshot is still being captured", 409);
     }
   }
@@ -273,7 +275,7 @@ export class SimulatedBackend {
         const name = text(body.name, "Experiment name");
         const time = Math.round((this.epoch + this.now()) * 1e9);
         this.active = {
-          id: `demo-${++this.experimentNumber}`, name, description: typeof body.description === "string" ? body.description : "",
+          id: `demo-${++this.experimentNumber}`, stopping: false, name, description: typeof body.description === "string" ? body.description : "",
           run_id: GENERATION, started_at_ns: time, elapsed_ns: 0, start_cursor: this.cursor,
           directory: "browser memory only; not saved", telemetry_profile: text(body.telemetry_profile, "Telemetry profile"),
           clock_sync: { state: "synchronized", server: "simulated browser clock (no NTP)", offset_ns: 0, round_trip_ns: 0, stratum: 0, synchronized_at_ns: time },
@@ -288,8 +290,19 @@ export class SimulatedBackend {
         this.append("STATUSTEXT", this.model.text(`Experiment mark: ${label}`), this.now());
         return json({ label, cursor: this.cursor, elapsed_s: active.elapsed_ns / 1e9 });
       }
-      if (path === "/v1/experiment/stop" && method === "POST") {
+      if ((path === "/v1/experiment/prepare-stop" || path === "/v1/experiment/stop") && method === "POST") {
         const active = this.requireExperiment();
+        if (body.experiment_id !== active.id) throw new DemoRequestError("Experiment changed", 409);
+        active.stopping = true;
+        this.model.motorTarget = 0;
+        this.model.motorControlId = crypto.randomUUID();
+        if (path.endsWith("/prepare-stop")) {
+          while (this.model.motorSpeed > 0) {
+            await sleep(20, signal ?? new AbortController().signal);
+            this.advance();
+          }
+          return json({ active });
+        }
         if (this.model.armed || this.model.motorTarget > 0 || this.model.motorSpeed > 0 || this.model.rotorRpm > 1) {
           throw new DemoRequestError("Stop the motor, wait for spin-down and disarm before ending the experiment", 409);
         }
@@ -302,6 +315,7 @@ export class SimulatedBackend {
       }
       if (path === "/v1/motor" && method === "GET") return json(this.model.motorStatus(this.now()));
       if (path === "/v1/motor" && method === "PUT") {
+        if (body.experiment_id !== this.requireExperiment().id) throw new DemoRequestError("Experiment changed", 409);
         this.requireChecks();
         if (!this.model.motorConnected || body.device_id !== "demo-motor") throw new DemoRequestError("Simulated motor is disconnected", 409);
         if (body.control_id !== this.model.motorControlId) throw new DemoRequestError("Motor control session changed; explicitly start again", 409);

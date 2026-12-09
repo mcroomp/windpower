@@ -127,9 +127,10 @@ export class LinkHubApi {
     return this.request("GET", "/v1/motor", undefined, AbortSignal.timeout(3_000));
   }
 
-  runMotor(deviceId: string, controlId: string, speedPercent: number, direction: "forward" | "reverse", timeoutMs: number): Promise<MotorStatus> {
+  runMotor(deviceId: string, controlId: string, speedPercent: number, direction: "forward" | "reverse", timeoutMs: number, experimentId: string): Promise<MotorStatus> {
     return this.request("PUT", "/v1/motor", {
       device_id: deviceId, control_id: controlId, speed_percent: speedPercent, direction, timeout_ms: timeoutMs,
+      experiment_id: experimentId,
     }, AbortSignal.timeout(3_000));
   }
 
@@ -154,8 +155,14 @@ export class LinkHubApi {
     return this.request("POST", "/v1/experiment/mark", { label }, AbortSignal.timeout(5_000));
   }
 
-  stopExperiment(): Promise<SavedExperiment> {
-    return this.request("POST", "/v1/experiment/stop", {}, AbortSignal.timeout(120_000));
+  async prepareExperimentStop(experimentId: string): Promise<ExperimentInfo> {
+    return (await this.request<{ active: ExperimentInfo }>(
+      "POST", "/v1/experiment/prepare-stop", { experiment_id: experimentId }, AbortSignal.timeout(30_000),
+    )).active;
+  }
+
+  stopExperiment(experimentId: string): Promise<SavedExperiment> {
+    return this.request("POST", "/v1/experiment/stop", { experiment_id: experimentId }, AbortSignal.timeout(120_000));
   }
 
   cameraStatus(): Promise<CameraStatus> {

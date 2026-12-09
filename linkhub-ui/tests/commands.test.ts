@@ -35,7 +35,7 @@ describe("shared command runner", () => {
   it("includes video verification alongside the snapshot in experiment status", async () => {
     const { experiment, output, runner } = sharedRunner();
     experiment.refresh.mockResolvedValue({
-      id: "experiment-1", run_id: "run-1", name: "Spin", description: "", started_at_ns: 0,
+      id: "experiment-1", stopping: false, run_id: "run-1", name: "Spin", description: "", started_at_ns: 0,
       start_cursor: "v1:1", directory: "experiments/one", telemetry_profile: "wifi",
       elapsed_ns: 0,
       clock_sync: { state: "synchronized", server: "test", offset_ns: 0, round_trip_ns: 0, stratum: 2, synchronized_at_ns: 0 },

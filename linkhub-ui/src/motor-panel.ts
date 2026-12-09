@@ -160,7 +160,7 @@ export class MotorPanel {
     const speed = Number(this.speed.value);
     if (!Number.isInteger(speed) || speed < 1 || speed > 100) throw new Error("Speed must be 1..100%");
     const direction = this.status?.available ? this.status.direction : "forward";
-    const status = await this.api.runMotor(this.ownedDevice, this.ownedConnection, speed, direction, LEASE_MS);
+    const status = await this.api.runMotor(this.ownedDevice, this.ownedConnection, speed, direction, LEASE_MS, this.leaseExperimentId);
     this.update(status);
     if (revision !== this.revision) return;
     if (!status.available || !status.connected || !status.running || status.stopping

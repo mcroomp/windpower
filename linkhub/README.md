@@ -261,9 +261,10 @@ Routes come from `linkhub\src\http.rs`.
 | `/v1/mavlink/status` | `GET` | Live link + vehicle status snapshot. |
 | `/v1/motor` | `GET`, `PUT` | Optional Bluetooth motor status and set-running command. |
 | `/v1/motor/stop` | `POST` | Optional Bluetooth motor stop command. |
-| `/v1/experiment` | `GET` | The active experiment, including `clock_sync`, monotonic `elapsed_ns` and `snapshot` status, or `{"active": null}`. |
+| `/v1/experiment` | `GET` | The active experiment, including `stopping`, `clock_sync`, monotonic `elapsed_ns` and `snapshot` status, or `{"active": null}`. |
 | `/v1/experiment/start` | `POST` | Start an experiment: `{"name": "...", "description": "..."}`. Synchronize LinkHub UTC, then capture parameters, Lua scripts and firmware in the background. Failed synchronization warns and locks browser/CLI arming and motor starts without preventing recording (see [Experiments](../design/linkhub.md#experiments)). Returns 409 `experiment_running` if one is active. |
-| `/v1/experiment/stop` | `POST` | End the active experiment and save its journal window as `mavlog.json` in the experiment directory, then download new onboard logs there in the background. Returns the path and record count; 409 `experiment_not_running` otherwise. |
+| `/v1/experiment/prepare-stop` | `POST` | With `{experiment_id}`, latch shutdown and stop the bench motor without closing the recording. See [shutdown semantics](../design/linkhub.md#experiments). |
+| `/v1/experiment/stop` | `POST` | With `{experiment_id}`, latch shutdown, stop the bench motor, and save the journal as `mavlog.json`, then download new onboard logs in the background. Returns the path and record count; 409 `experiment_not_running` otherwise. |
 | `/v1/experiment/mark` | `POST` | Journal a labelled segment boundary: `{"label": "..."}`. Returns 400 `invalid_mark` for an empty or over-long label; 409 `experiment_not_running` otherwise. |
 | `/v1/camera` | `GET` | Phone camera URL and QR code SVG, connected phones, recordings received for the active experiment, and server `now_ns` for freshness checks. |
 | `/v1/camera/{device}/heartbeat` | `POST` | Phone camera registration: `{"label": "...", "recording": <experiment id or null>}`. Returns `{"active": ...}`. |
@@ -275,12 +276,14 @@ Routes come from `linkhub\src\http.rs`.
 When enabled, status includes `connected`, `device`, `device_id`, `control_id`, `running`,
 `speed_percent` (applied command), `target_speed_percent`, `stopping`, `direction`,
 `command_expires_in_ms`, and `error`. Command percentages are not measured RPM.
-`PUT /v1/motor` takes `{"device_id": "...", "control_id": "...", "speed_percent": 10,
+`PUT /v1/motor` takes `{"experiment_id": "...", "device_id": "...", "control_id": "...", "speed_percent": 10,
 "direction": "forward", "timeout_ms": 2000}`; speed is `1..100`, direction is
 `forward` only (reverse is rejected), and timeout must be positive and no greater than
 `--motor-max-command-timeout-ms`. Use the current status's control ID for an
 explicit start, then retain it for that lease's renewals. It changes on connection,
 stop, and expiry; stale control IDs and device changes return HTTP 409.
+Starts and renewals also require the exact active experiment with `stopping=false`;
+see the [server interlock](../design/linkhub.md#bluetooth-bench-motor).
 Automatic connection never starts the motor, and ambiguous discovery is rejected;
 see [discovery and safety semantics](../design/linkhub.md#bluetooth-bench-motor).
 Use `POST /v1/motor/stop` to turn off, not a zero-speed running command.

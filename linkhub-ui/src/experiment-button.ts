@@ -8,6 +8,7 @@ const STAGE_LABELS: Record<Exclude<ExperimentStage, "idle" | "running">, string>
   "spin-down": "Rotor spin-down…",
   disarming: "Safe-off…",
   saving: "Saving log…",
+  "stop-failed": "Retry experiment stop",
 };
 
 export class ExperimentButton {
@@ -29,7 +30,7 @@ export class ExperimentButton {
     this.element<HTMLButtonElement>("#experiment-cancel").addEventListener("click", () => dialog.close());
 
     button.addEventListener("click", () => {
-      if (experiment.running) {
+      if (experiment.running || experiment.stage === "stop-failed") {
         void experiment.stop().catch(() => undefined);
       } else if (experiment.stage === "idle") {
         error.hidden = true;
@@ -82,8 +83,8 @@ export class ExperimentButton {
     const stage = this.experiment.stage;
     let text: string;
     let state: "start" | "stop" | "stopping";
-    if (active && stage === "running") {
-      text = `■ Stop  ${formatElapsed(this.experiment.elapsedMilliseconds)}`;
+    if (active && (stage === "running" || stage === "stop-failed")) {
+      text = `${stage === "stop-failed" ? "Retry stop" : "■ Stop"}  ${formatElapsed(this.experiment.elapsedMilliseconds)}`;
       state = "stop";
     } else if (stage !== "idle" && stage !== "running") {
       text = STAGE_LABELS[stage];

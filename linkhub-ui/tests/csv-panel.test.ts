@@ -33,7 +33,7 @@ const populated: CsvStatus = {
   ],
 };
 const EXPERIMENT: ExperimentInfo = {
-  id: "experiment-1", run_id: "run-1", name: "Strain", description: "", directory: "experiment",
+  id: "experiment-1", stopping: false, run_id: "run-1", name: "Strain", description: "", directory: "experiment",
   start_cursor: "v1:1", started_at_ns: 10e9, elapsed_ns: 600e9, telemetry_profile: "wifi",
   snapshot: { state: "complete", error: null, scripts: [], parameter_count: 1, completed_at_ns: 11e9 },
   clock_sync: { state: "synchronized", server: "test", offset_ns: 0, round_trip_ns: 1, stratum: 2, synchronized_at_ns: 10e9 },
