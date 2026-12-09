@@ -166,12 +166,49 @@ Parameter-reference ownership note:
 
 ## MAVLink Log Diagnosis (Agent Critical)
 
-For ANY problematic hardware or SITL run, query LinkHub's canonical journal
-with `linkhub query` before writing one-off parsing code. Use the native
-`types`, `show`, `count`, `stats`, `armed`, `statustext`, `nvf`, `param`, and
-`diagnostics` subcommands; pipe `show --json` into `jq` for composed analysis.
-See `design/linkhub.md` for the full interface. Do not export duplicate
-transport logs.
+### Recorded experiments: inspect the saved files, not the journal
+
+For a recorded experiment, first locate its directory (for example
+`experiments/<UTC>_<name-slug>_<id8>/`) and inventory **all files and
+subdirectories actually present**. Do not assume filenames or artifact
+availability. Inspect the metadata and use the concrete saved artifacts relevant
+to the question:
+
+- `experiment.txt`: experiment name, purpose, UTC start, experiment/run IDs and
+  telemetry profile.
+- `mavlog.json`: exported MAVLink RX/TX records and LinkHub diagnostic events,
+  including commands, parameter changes, arming/mode transitions and telemetry.
+  Inspect its actual schema before parsing; check the experiment window and
+  parsed record count against its metadata.
+- `parameters.json`: decoded vehicle parameters captured at experiment start;
+  `param.pck` is the corresponding raw packed snapshot. Check `mavlog.json` for
+  subsequent parameter changes rather than assuming the start values persisted.
+- `snapshot.json`: snapshot completeness/errors, captured firmware, script
+  sizes/hashes and vehicle-reported message intervals.
+- `scripts/`: the Lua scripts actually captured from the vehicle. Use these,
+  not today's working-tree scripts, to interpret commands and diagnostic schemas,
+  including diagnostic-array validity masks.
+- `onboard_logs.json` and `onboard-*.BIN`: onboard-log inventory/download status
+  and captured DataFlash logs; check which logs were actually downloaded.
+- `video-*` recordings and any other files present: inspect their metadata and
+  use them when relevant; do not assume every experiment has the same artifacts.
+
+**Do not run `linkhub query` against a recorded experiment directory or try to
+find its original journal when its saved export is available.** The export is
+the evidence for that experiment; `linkhub query` reads `.lhc` journal chunks,
+not `mavlog.json`. Parse the saved JSON directly. Filter MAVLink records by
+direction and vehicle system/component identity (for example, do not interpret
+a GCS heartbeat as a vehicle disarm). Distinguish configured limits, commanded
+setpoints and observed outputs; report sample counts and separate active/armed
+operation from startup/shutdown when relevant.
+
+### Runs without a saved experiment export
+
+For hardware or SITL runs that have a LinkHub journal but no saved experiment
+export, use `linkhub query` before writing one-off journal parsing code. Use its
+native `types`, `show`, `count`, `stats`, `armed`, `statustext`, `nvf`, `param`,
+and `diagnostics` subcommands; compose `show --json` output as needed. See
+`design/linkhub.md` for the full interface. Do not export duplicate transport logs.
 
 For timing, phase or spectra, use vehicle timestamps, not LinkHub receive
 time: `DEBUG_FLOAT_ARRAY.time_usec` (rawes.lua boot time),

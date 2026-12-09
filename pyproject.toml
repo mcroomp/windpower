@@ -45,7 +45,7 @@ dev = [
 
 [tool.ruff]
 target-version = "py314"
-extend-exclude = ["archive", "tmp", "simulation/logs", "**/tests/oneoff"]
+extend-exclude = ["archive", "tmp", "simulation/logs", "**/tests/oneoff", "analysis/rotor_blades"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "UP", "SIM"]
@@ -62,8 +62,12 @@ name = "microsoft-python"
 url = "https://packagefeedproxy.microsoft.io/pypi/simple/"
 default = true
 
+[tool.setuptools.exclude-package-data]
+analysis = ["rotor_blades/*", "rotor_blades/**/*"]
+
 [tool.setuptools.packages.find]
 where = ["."]
+exclude = ["analysis.rotor_blades", "analysis.rotor_blades.*"]
 include = [
     "simulation",
     "simulation.*",

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rotor-blade-analysis"
+version = "0.1.0"
+description = "Offline side-view rotor-blade measurements and telemetry correlation"
+requires-python = ">=3.14"
+dependencies = ["numpy", "opencv-python-headless"]
+
+[dependency-groups]
+dev = ["pyright", "pytest", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "UP", "SIM"]
+
+[[tool.uv.index]]
+name = "microsoft-python"
+url = "https://packagefeedproxy.microsoft.io/pypi/simple/"
+default = true

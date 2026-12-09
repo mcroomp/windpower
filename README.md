@@ -106,6 +106,12 @@ The detailed boundary and proposal live in [linkhub.md](design/linkhub.md).
 | Offline reports, envelope analysis, telemetry playback | [analysis/](analysis/), [envelope/](envelope/), [viz3d/](viz3d/) |
 | Deployed Lua and standalone tools | [scripts/](scripts/) |
 
+### Recorded rotor-video analysis
+
+The [rotor-blade analysis tools](analysis/rotor_blades/README.md) correlate
+saved side-view recordings with exported MAVLink RPM and collective outputs.
+See the package README for setup, reproducible commands and measurement limits.
+
 ---
 
 ## Documentation Map
