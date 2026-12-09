@@ -174,6 +174,7 @@ impl VideoSessions {
 #[derive(Clone, Debug, Serialize)]
 pub struct ActiveExperiment {
     pub id: Uuid,
+    pub stopping: bool,
     pub name: String,
     pub description: String,
     pub run_id: Uuid,
@@ -441,6 +442,10 @@ pub enum ExperimentError {
     AlreadyRunning(String),
     #[error("no experiment is running")]
     NotRunning,
+    #[error("experiment changed; start the motor explicitly in the current experiment")]
+    Changed,
+    #[error("experiment is stopping; motor starts and renewals are locked")]
+    Stopping,
     #[error(transparent)]
     Journal(#[from] JournalError),
     #[error("{0}")]
@@ -487,6 +492,16 @@ fn validate_stream_id(stream: &str) -> Result<(), ExperimentError> {
 }
 
 impl ExperimentStore {
+    pub fn begin_stopping(&self, id: Uuid) -> Result<(), ExperimentError> {
+        let mut active = self.lock_active();
+        let experiment = active.as_mut().ok_or(ExperimentError::NotRunning)?;
+        if experiment.id != id {
+            return Err(ExperimentError::Changed);
+        }
+        experiment.stopping = true;
+        Ok(())
+    }
+
     /// Without a `snapshot_source` every experiment's snapshot fails, so
     /// clients that gate on it refuse arm and motor actions.
     #[must_use]
@@ -794,6 +809,7 @@ impl ExperimentStore {
         };
         let experiment = ActiveExperiment {
             id,
+            stopping: false,
             name: name.to_owned(),
             description: description.to_owned(),
             run_id,

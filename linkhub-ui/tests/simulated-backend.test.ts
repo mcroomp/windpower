@@ -78,7 +78,7 @@ describe("interactive browser simulator", () => {
       const motorControlId = motor.control_id;
       const runWithMotor = async (milliseconds: number) => {
         for (let elapsed = 0; elapsed < milliseconds; elapsed += 500) {
-          await api.runMotor("demo-motor", motorControlId, 40, "forward", 2000);
+          await api.runMotor("demo-motor", motorControlId, 40, "forward", 2000, experiment.active!.id);
           await vi.advanceTimersByTimeAsync(Math.min(500, milliseconds - elapsed));
         }
       };
@@ -129,28 +129,30 @@ describe("interactive browser simulator", () => {
     await expect(api.setArmed(true)).rejects.toThrow("Start an experiment");
     const motor = await api.motorStatus();
     if (!motor.available || !motor.control_id) throw new Error("Missing simulated motor connection");
-    await expect(api.runMotor("demo-motor", motor.control_id, 40, "forward", 2000)).rejects.toThrow("Start an experiment");
-    await api.startExperiment("Lease", "", "wifi");
+    await expect(api.runMotor("demo-motor", motor.control_id, 40, "forward", 2000, "none")).rejects.toThrow("Start an experiment");
+    const active = await api.startExperiment("Lease", "", "wifi");
     await expect(api.setArmed(true)).rejects.toThrow("captured");
     advance(1000);
-    await expect(api.runMotor("demo-motor", "old-connection", 40, "forward", 2000)).rejects.toThrow("control session changed");
-    await api.runMotor("demo-motor", motor.control_id, 40, "forward", 2000);
+    await expect(api.runMotor("demo-motor", "old-connection", 40, "forward", 2000, active.id)).rejects.toThrow("control session changed");
+    await api.runMotor("demo-motor", motor.control_id, 40, "forward", 2000, active.id);
     advance(1000);
     expect(await api.motorStatus()).toMatchObject({ running: true, speed_percent: expect.closeTo(20, 6) });
-    await expect(api.stopExperiment()).rejects.toThrow("spin-down");
+    await expect(api.stopExperiment(active.id)).rejects.toThrow("spin-down");
+    await expect(api.runMotor("demo-motor", motor.control_id, 40, "forward", 2000, active.id)).rejects.toThrow("stopping");
     await api.stopMotor();
     expect(await api.motorStatus()).toMatchObject({ stopping: true, target_speed_percent: 0 });
     advance(500);
     expect(await api.motorStatus()).toMatchObject({ stopping: true });
     advance(60 * 60 * 1000);
     expect(await api.motorStatus()).toMatchObject({ running: false, stopping: false, speed_percent: 0 });
-    expect((await api.stopExperiment()).path).toBeNull();
-    await api.startExperiment("Lease expiry", "", "wifi");
+    expect((await api.stopExperiment(active.id)).path).toBeNull();
+    const next = await api.startExperiment("Lease expiry", "", "wifi");
     advance(1000);
     const restarted = await api.motorStatus();
     if (!restarted.available || !restarted.control_id) throw new Error("Missing simulated motor connection");
-    await expect(api.runMotor("demo-motor", motor.control_id, 60, "forward", 2000)).rejects.toThrow("control session changed");
-    await api.runMotor("demo-motor", restarted.control_id, 60, "forward", 2000);
+    await expect(api.runMotor("demo-motor", restarted.control_id, 60, "forward", 2000, active.id)).rejects.toThrow("Experiment changed");
+    await expect(api.runMotor("demo-motor", motor.control_id, 60, "forward", 2000, next.id)).rejects.toThrow("control session changed");
+    await api.runMotor("demo-motor", restarted.control_id, 60, "forward", 2000, next.id);
     advance(2200);
     expect(await api.motorStatus()).toMatchObject({ running: false, stopping: true, target_speed_percent: 0 });
     advance(10_000);

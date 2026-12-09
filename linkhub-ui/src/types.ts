@@ -76,6 +76,7 @@ export interface ExperimentSnapshot {
 
 export interface ExperimentInfo {
   id: string;
+  stopping: boolean;
   name: string;
   description: string;
   run_id: string;

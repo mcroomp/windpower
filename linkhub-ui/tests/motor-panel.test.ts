@@ -226,13 +226,13 @@ describe("Bluetooth motor panel", () => {
   it("renews a two-second lease every 500 ms and stops when closed", async () => {
     const { panel, api, speed } = setup();
     await panel.turnOn();
-    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", "connection-1", 10, "forward", 2000);
+    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", "connection-1", 10, "forward", 2000, "experiment-1");
     await vi.advanceTimersByTimeAsync(500);
     expect(api.runMotor).toHaveBeenCalledTimes(2);
     speed.value = "25";
     speed.dispatchEvent(new Event("change"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", "connection-1", 25, "forward", 2000);
+    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", "connection-1", 25, "forward", 2000, "experiment-1");
     panel.close();
     await vi.advanceTimersByTimeAsync(0);
     expect(api.stopMotor).toHaveBeenCalledTimes(1);
@@ -376,7 +376,7 @@ describe("Bluetooth motor panel", () => {
     expect(api.stopMotor).not.toHaveBeenCalled();
     expect(elements.get("on")!.disabled).toBe(false);
     await panel.turnOn();
-    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", "connection-2", 10, "forward", 2000);
+    expect(api.runMotor).toHaveBeenLastCalledWith("motor-1", "connection-2", 10, "forward", 2000, "experiment-1");
     panel.dispose();
   });
 });

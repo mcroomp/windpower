@@ -479,7 +479,8 @@ at each change of test condition; each mark starts a named segment that the
 analysis tools summarise separately.
 Stop runs these steps in order:
 
-1. ramps the Bluetooth motor down and waits for the ramp to finish;
+1. latches server-side shutdown to block motor starts and renewals, then ramps
+   the Bluetooth motor down and waits for the ramp to finish;
 2. waits up to 60 s for rotor RPM to fall to about zero (if RPM telemetry is
    missing, it warns and continues);
 3. applies canonical safe-off, which disarms the vehicle;
@@ -497,8 +498,9 @@ until a heartbeat arrives; absence of telemetry is not a disarm confirmation
 for a previously connected vehicle.
 
 If a step fails, for example the rotor is still turning or the motor stop
-times out, the experiment stays open so you can press Stop again. Experiment
-state lives on the server, so a page reload picks up a running experiment.
+times out, the experiment stays open with motor starts locked so you can press
+**Retry stop**. Reloading preserves the server's shutdown latch. See the
+[server interlock and physical-stop limitations](../design/linkhub.md#bluetooth-bench-motor).
 The terminal (and Node CLI) offers `experiment status`,
 `experiment start NAME [--description TEXT]`, and `experiment stop`.
 See [LinkHub experiment semantics](../design/linkhub.md#experiments) for the

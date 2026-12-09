@@ -698,15 +698,22 @@ class LinkHubClient:
     def motor_status(self) -> dict[str, Any]:
         return self._request_json("GET", "/v1/motor")
 
+    def experiment_status(self) -> dict[str, Any]:
+        return self._request_json("GET", "/v1/experiment")
+
     def motor_set(
         self,
         device_id: str,
+        control_id: str,
+        experiment_id: str,
         speed_percent: int,
         direction: str,
         timeout_ms: int = 2000,
     ) -> dict[str, Any]:
         return self._request_json("PUT", "/v1/motor", {
             "device_id": device_id,
+            "control_id": control_id,
+            "experiment_id": experiment_id,
             "speed_percent": speed_percent,
             "direction": direction,
             "timeout_ms": timeout_ms,
@@ -714,9 +721,6 @@ class LinkHubClient:
 
     def motor_stop(self) -> dict[str, Any]:
         return self._request_json("POST", "/v1/motor/stop", {})
-
-    def motor_reconnect(self) -> dict[str, Any]:
-        return self._request_json("POST", "/v1/motor/reconnect", {})
 
     def _send_raw(
         self,
@@ -844,6 +848,8 @@ class LinkHubMotorController:
         self.direction = direction
         self.enabled = False
         self._device_id: str | None = None
+        self._control_id: str | None = None
+        self._experiment_id: str | None = None
         self._renew_stop = threading.Event()
         self._renew_thread: threading.Thread | None = None
 
@@ -852,7 +858,7 @@ class LinkHubMotorController:
         if not status.get("available"):
             raise LinkHubError("LinkHub motor support is not configured")
         if not status.get("connected"):
-            status = self._session.motor_reconnect()
+            raise LinkHubError("Wait for LinkHub to connect to the Bluetooth motor")
         device_id = status.get("device_id")
         if not isinstance(device_id, str) or not device_id:
             raise LinkHubError("LinkHub motor did not report a connected device ID")
@@ -870,6 +876,23 @@ class LinkHubMotorController:
     def start(self) -> None:
         if self.speed <= 0:
             raise ValueError("motor speed must be positive before start")
+        if self._device_id is None:
+            raise LinkHubError("Connect the Bluetooth motor before starting it")
+        active = self._session.experiment_status().get("active")
+        if not isinstance(active, dict) or active.get("stopping") is not False:
+            raise LinkHubError("Start a running experiment before starting the motor")
+        experiment_id = active.get("id")
+        status = self._session.motor_status()
+        control_id = status.get("control_id")
+        if (not status.get("connected") or status.get("device_id") != self._device_id
+                or not isinstance(control_id, str) or not control_id):
+            raise LinkHubError("Motor connection changed; connect again before starting")
+        if status.get("running") or status.get("stopping"):
+            raise LinkHubError("Stop the motor before taking control")
+        if not isinstance(experiment_id, str) or not experiment_id:
+            raise LinkHubError("Experiment did not report an ID")
+        self._experiment_id = experiment_id
+        self._control_id = control_id
         self._renew()
         self.enabled = True
         if self._renew_thread is None:
@@ -883,6 +906,8 @@ class LinkHubMotorController:
 
     def stop(self) -> None:
         self.enabled = False
+        self._control_id = None
+        self._experiment_id = None
         self._session.motor_stop()
 
     def close(self) -> None:
@@ -894,10 +919,12 @@ class LinkHubMotorController:
         self._session.motor_stop()
 
     def _renew(self) -> None:
-        if self._device_id is None:
-            raise LinkHubError("Connect the Bluetooth motor before starting it")
+        if self._device_id is None or self._control_id is None or self._experiment_id is None:
+            raise LinkHubError("Start the Bluetooth motor explicitly before renewing it")
         self._session.motor_set(
             self._device_id,
+            self._control_id,
+            self._experiment_id,
             self.speed,
             "forward" if self.direction == "F" else "reverse",
             timeout_ms=2000,

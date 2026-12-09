@@ -3,11 +3,11 @@ import { recordingProblem } from "./camera-recording";
 import { isArmed } from "./mav";
 import type { PassiveController } from "./passive";
 import type { TelemetryStore } from "./telemetry";
-import type { CameraPhone, CameraStatus, ExperimentInfo, MessageRecord, MotorStatus, SavedExperiment } from "./types";
+import type { CameraPhone, CameraStatus, ExperimentInfo, MessageRecord, SavedExperiment } from "./types";
 import { MOTOR_TO_ROTOR_GEAR_RATIO } from "./vehicle-motion";
 
 export type ExperimentStage = "idle" | "starting" | "running"
-  | "stopping-motor" | "spin-down" | "disarming" | "saving";
+  | "stopping-motor" | "spin-down" | "disarming" | "saving" | "stop-failed";
 
 export interface VideoCheck {
   state: "pending" | "ready" | "failed";
@@ -18,7 +18,6 @@ type CameraBaseline = CameraStatus | { error: string };
 
 export interface ExperimentTiming {
   pollMs: number;
-  motorStopTimeoutMs: number;
   spinDownTimeoutMs: number;
   recordingTimeoutMs: number;
   /** Rotor RPM older than this is treated as unavailable. */
@@ -30,7 +29,6 @@ export interface ExperimentTiming {
 
 const DEFAULT_TIMING: ExperimentTiming = {
   pollMs: 250,
-  motorStopTimeoutMs: 30_000,
   spinDownTimeoutMs: 60_000,
   recordingTimeoutMs: 15_000,
   rpmFreshMs: 2_000,
@@ -41,7 +39,7 @@ const DEFAULT_TIMING: ExperimentTiming = {
 
 type ExperimentApi = Pick<
   LinkHubApi,
-  "experiment" | "startExperiment" | "stopExperiment" | "markExperiment" | "motorStatus" | "stopMotor"
+  "experiment" | "startExperiment" | "stopExperiment" | "prepareExperimentStop" | "markExperiment"
   | "status" | "cameraStatus" | "onboardLogEvents"
 >;
 
@@ -67,10 +65,6 @@ export function formatElapsed(ms: number): string {
   const seconds = total % 60;
   const pad = (value: number) => String(value).padStart(2, "0");
   return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`;
-}
-
-function motorSpinning(status: MotorStatus): boolean {
-  return status.available && (status.running || status.stopping || status.speed_percent > 0);
 }
 
 /** Null once LinkHub has saved the start-of-experiment parameters and scripts. */
@@ -142,7 +136,7 @@ export class ExperimentController {
 
   /** True while an experiment is active and not being stopped. */
   get running(): boolean {
-    return this.current !== null && this.currentStage === "running";
+    return this.current !== null && !this.current.stopping && this.currentStage === "running";
   }
 
   get controlsReady(): boolean {
@@ -345,11 +339,12 @@ export class ExperimentController {
         throw new Error("No experiment is running");
       }
       this.setState(active, "stopping-motor");
-      await this.stopMotor();
+      this.write("Experiment stop: locking motor starts and ramping the bench motor down");
+      this.setState(await this.api.prepareExperimentStop(active.id), "stopping-motor");
       await this.waitForSpinDown();
       await this.disarm();
       this.setStage("saving");
-      const saved = await this.api.stopExperiment();
+      const saved = await this.api.stopExperiment(active.id);
       this.setState(null, "idle");
       if (saved.path === null) {
         this.write(`Experiment finished: ${saved.record_count} records. No experiment data saved.`);
@@ -366,21 +361,6 @@ export class ExperimentController {
       this.setState(active, active ? "running" : "idle");
       this.write(`Experiment stop failed (press Stop to retry): ${message(error)}`, "error");
       throw error;
-    }
-  }
-
-  private async stopMotor(): Promise<void> {
-    const status = await this.api.motorStatus();
-    if (!motorSpinning(status)) return;
-    this.write("Experiment stop: ramping the bench motor down");
-    let latest = await this.api.stopMotor();
-    const deadline = this.timing.now() + this.timing.motorStopTimeoutMs;
-    while (motorSpinning(latest)) {
-      if (this.timing.now() >= deadline) {
-        throw new Error("Bench motor did not report stopped; not disarming");
-      }
-      await this.timing.sleep(this.timing.pollMs);
-      latest = await this.api.motorStatus();
     }
   }
 
@@ -455,6 +435,7 @@ export class ExperimentController {
   }
 
   private setState(active: ExperimentInfo | null, stage: ExperimentStage): void {
+    if (active?.stopping && stage === "running") stage = "stop-failed";
     const changedExperiment = this.current?.id !== active?.id;
     const snapshotChanged = this.current?.snapshot.state !== active?.snapshot.state
       || this.current?.snapshot.error !== active?.snapshot.error;

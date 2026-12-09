@@ -1937,35 +1937,49 @@ mod tests {
         task.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn http_automatic_connection_and_connection_bound_commands() {
-        async fn call(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .header("content-type", "application/json")
-                        .body(Body::from(body.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let status = response.status();
-            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            (status, serde_json::from_slice(&bytes).unwrap())
-        }
+    async fn call(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
 
+    #[tokio::test]
+    async fn http_motor_experiment_interlock() {
         let directory = tempfile::TempDir::new().unwrap();
         let (journal, task) = crate::journal::JournalHandle::start(
             crate::journal::JournalConfig::for_directory(directory.path(), uuid::Uuid::new_v4()),
         )
         .await
         .unwrap();
-        let (motor, _) = test_controller(Duration::from_secs(1), 10_000);
+        let (motor, writes) = test_controller(Duration::from_secs(1), 10_000);
         let motor = Arc::new(motor);
-        let app = crate::http::router_with_motor(journal.clone(), None, Some(motor.clone()));
+        let unconfigured =
+            crate::http::router_with_motor(journal.clone(), None, Some(motor.clone()));
+        let app = crate::http::router_with_motor_and_static(
+            journal.clone(),
+            None,
+            Some(motor.clone()),
+            Some(crate::experiment::ExperimentConfig {
+                directory: directory.path().join("experiments"),
+                time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
+                camera: None,
+            }),
+            None,
+            false,
+            None,
+        );
 
         motor.start_supervisor();
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -1982,28 +1996,375 @@ mod tests {
         assert_eq!(status["running"], false);
         assert_eq!(status["device_id"], "motor-1");
 
+        let command = json!({
+            "experiment_id": uuid::Uuid::new_v4(),
+            "device_id": "motor-1", "control_id": control_id, "speed_percent": 10,
+            "direction": "forward", "timeout_ms": 2000
+        });
+        assert_eq!(
+            call(&unconfigured, "PUT", "/v1/motor", command.clone())
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (code, error) = call(&app, "PUT", "/v1/motor", command.clone()).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(error["error"], "experiment_not_running");
+        assert!(!motor.status().running);
+        assert_eq!(
+            call(&app, "POST", "/v1/motor/stop", json!({})).await.0,
+            StatusCode::OK
+        );
+        let control_id = connection(&motor);
+        let (code, started) = call(
+            &app,
+            "POST",
+            "/v1/experiment/start",
+            json!({"name": "Motor interlock"}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let experiment_id = started["active"]["id"].clone();
+        let (code, error) = call(&app, "PUT", "/v1/motor", command).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(error["error"], "experiment_changed");
+
         let (code, _) = call(&app, "PUT", "/v1/motor", json!({
+            "experiment_id": experiment_id,
             "device_id": "wrong", "control_id": control_id, "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
         })).await;
         assert_eq!(code, StatusCode::CONFLICT);
         let (code, error) = call(&app, "PUT", "/v1/motor", json!({
+            "experiment_id": experiment_id,
             "device_id": "motor-1", "control_id": control_id, "speed_percent": 10, "direction": "reverse", "timeout_ms": 2000
         })).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert_eq!(error["error"], "invalid_motor_command");
         let (code, error) = call(&app, "PUT", "/v1/motor", json!({
+            "experiment_id": experiment_id,
             "device_id": "motor-1", "control_id": "old-connection", "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
         })).await;
         assert_eq!(code, StatusCode::CONFLICT);
         assert_eq!(error["error"], "motor_connection_changed");
         let (code, status) = call(&app, "PUT", "/v1/motor", json!({
+            "experiment_id": experiment_id,
             "device_id": "motor-1", "control_id": control_id, "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
         })).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(status["running"], true);
-        let (code, status) = call(&app, "POST", "/v1/motor/stop", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(motor.status().speed_percent > 0);
+
+        let stopping_app = app.clone();
+        let stop_id = experiment_id.clone();
+        let stopping = tokio::spawn(async move {
+            call(
+                &stopping_app,
+                "POST",
+                "/v1/experiment/prepare-stop",
+                json!({"experiment_id": stop_id}),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !motor.status().stopping {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Client cancellation must not cancel the latched stop or release the command interlock.
+        stopping.abort();
+        let (code, error) = call(
+            &app,
+            "PUT",
+            "/v1/motor",
+            json!({
+                "experiment_id": experiment_id,
+                "device_id": "motor-1", "control_id": control_id, "speed_percent": 10,
+                "direction": "forward", "timeout_ms": 2000
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(error["error"], "experiment_stopping");
+        assert!(!motor.status().running);
+        assert_eq!(
+            lock(&writes)
+                .iter()
+                .rev()
+                .find(|write| write.as_str() != "H\n")
+                .unwrap(),
+            SAFE_STOP_COMMAND,
+        );
+        let (_, active) = call(&app, "GET", "/v1/experiment", json!({})).await;
+        assert_eq!(active["active"]["stopping"], true);
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/v1/experiment/stop",
+            json!({"experiment_id": experiment_id}),
+        )
+        .await;
         assert_eq!(code, StatusCode::OK);
-        assert_eq!(status["running"], false);
+        let (_, active) = call(&app, "GET", "/v1/experiment", json!({})).await;
+        assert!(active["active"].is_null());
+
+        let (_, started) = call(
+            &app,
+            "POST",
+            "/v1/experiment/start",
+            json!({"name": "Next"}),
+        )
+        .await;
+        let (_, error) = call(
+            &app,
+            "PUT",
+            "/v1/motor",
+            json!({
+                "experiment_id": experiment_id,
+                "device_id": "motor-1", "control_id": connection(&motor), "speed_percent": 10,
+                "direction": "forward", "timeout_ms": 2000
+            }),
+        )
+        .await;
+        assert_eq!(error["error"], "experiment_changed");
+        let (code, _) = call(
+            &app,
+            "PUT",
+            "/v1/motor",
+            json!({
+                "experiment_id": started["active"]["id"],
+                "device_id": "motor-1", "control_id": connection(&motor), "speed_percent": 10,
+                "direction": "forward", "timeout_ms": 2000
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/v1/experiment/stop",
+            json!({"experiment_id": started["active"]["id"]}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(!motor.status().running);
+        motor.close().await.unwrap();
+        journal.shutdown().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_failed_experiment_motor_stop_stays_locked_until_retried() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let (journal, task) = crate::journal::JournalHandle::start(
+            crate::journal::JournalConfig::for_directory(directory.path(), uuid::Uuid::new_v4()),
+        )
+        .await
+        .unwrap();
+        let backend = MockBackend::default();
+        let failures = backend.fail_writes.clone();
+        let motor =
+            Arc::new(MotorController::with_backend(backend, MotorConfig::default(), None).unwrap());
+        motor.connect().await.unwrap();
+        let app = crate::http::router_with_motor_and_static(
+            journal.clone(),
+            None,
+            Some(motor.clone()),
+            Some(crate::experiment::ExperimentConfig {
+                directory: directory.path().join("experiments"),
+                time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
+                camera: None,
+            }),
+            None,
+            false,
+            None,
+        );
+        let (_, started) = call(
+            &app,
+            "POST",
+            "/v1/experiment/start",
+            json!({"name": "Failed stop"}),
+        )
+        .await;
+        let id = started["active"]["id"].clone();
+        let request = json!({
+            "experiment_id": id, "device_id": "motor-1", "control_id": connection(&motor),
+            "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
+        });
+        assert_eq!(
+            call(&app, "PUT", "/v1/motor", request.clone()).await.0,
+            StatusCode::OK
+        );
+        *lock(&failures) = true;
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/v1/experiment/stop",
+            json!({"experiment_id": id}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        let (_, active) = call(&app, "GET", "/v1/experiment", json!({})).await;
+        assert_eq!(active["active"]["stopping"], true);
+        let (_, error) = call(&app, "PUT", "/v1/motor", request).await;
+        assert_eq!(error["error"], "experiment_stopping");
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/experiment/stop",
+                json!({"experiment_id": id})
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/experiment/start",
+                json!({"name": "Not yet"})
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+
+        *lock(&failures) = false;
+        motor.stop_supervisor();
+        motor.connect().await.unwrap();
+        let log_path = std::path::PathBuf::from(started["active"]["directory"].as_str().unwrap())
+            .join("mavlog.json");
+        tokio::fs::create_dir(&log_path).await.unwrap();
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/v1/experiment/stop",
+            json!({"experiment_id": id}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+        let (_, active) = call(&app, "GET", "/v1/experiment", json!({})).await;
+        assert_eq!(active["active"]["stopping"], true);
+        let (_, error) = call(
+            &app,
+            "PUT",
+            "/v1/motor",
+            json!({
+                "experiment_id": id, "device_id": "motor-1", "control_id": connection(&motor),
+                "speed_percent": 10, "direction": "forward", "timeout_ms": 2000
+            }),
+        )
+        .await;
+        assert_eq!(error["error"], "experiment_stopping");
+        tokio::fs::remove_dir(&log_path).await.unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/experiment/stop",
+                json!({"experiment_id": id})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        motor.close().await.unwrap();
+        journal.shutdown().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_experiment_without_connected_motor_can_stop_but_stale_shutdown_cannot_stop_a_new_experiment()
+     {
+        let directory = tempfile::TempDir::new().unwrap();
+        let (journal, task) = crate::journal::JournalHandle::start(
+            crate::journal::JournalConfig::for_directory(directory.path(), uuid::Uuid::new_v4()),
+        )
+        .await
+        .unwrap();
+        let backend = MockBackend::default();
+        *lock(&backend.fail_scan) = true;
+        let motor =
+            Arc::new(MotorController::with_backend(backend, MotorConfig::default(), None).unwrap());
+        assert!(motor.connect().await.is_err());
+        assert!(motor.status().error.is_some());
+        let app = crate::http::router_with_motor_and_static(
+            journal.clone(),
+            None,
+            Some(motor.clone()),
+            Some(crate::experiment::ExperimentConfig {
+                directory: directory.path().join("experiments"),
+                time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
+                camera: None,
+            }),
+            None,
+            false,
+            None,
+        );
+        let (_, started) = call(
+            &app,
+            "POST",
+            "/v1/experiment/start",
+            json!({"name": "No hardware"}),
+        )
+        .await;
+        let id = started["active"]["id"].clone();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/experiment/prepare-stop",
+                json!({"experiment_id": id})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/experiment/stop",
+                json!({"experiment_id": id})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, next) = call(
+            &app,
+            "POST",
+            "/v1/experiment/start",
+            json!({"name": "New experiment"}),
+        )
+        .await;
+        let (code, error) = call(
+            &app,
+            "POST",
+            "/v1/experiment/stop",
+            json!({"experiment_id": id}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(error["error"], "experiment_changed");
+        let (_, active) = call(&app, "GET", "/v1/experiment", json!({})).await;
+        assert_eq!(active["active"]["id"], next["active"]["id"]);
+        assert_eq!(active["active"]["stopping"], false);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/experiment/stop",
+                json!({"experiment_id": next["active"]["id"]})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
         motor.close().await.unwrap();
         journal.shutdown().await.unwrap();
         task.await.unwrap();

@@ -206,10 +206,15 @@ connection time, and connection initialization sends only the disabled/off
 command. Bluetooth loss releases the handles and resumes discovery.
 Automatic connection and reconnection never start or resume the motor.
 
-Every running command includes the connected `device_id`, current `control_id`, speed percentage,
+Every running command includes the active `experiment_id`, connected `device_id`, current `control_id`, speed percentage,
 direction, and a finite lease duration. The current motor is forward-only;
 reverse requests are rejected. LinkHub rejects commands for a different device.
 Motor operations and the supervisor are serialized.
+The server serializes experiment start/shutdown with motor command acceptance.
+Starts and renewals require the exact active experiment ID and `stopping=false`;
+without experiment logging configured they are also rejected. Stop remains
+available without an experiment. These checks cover the Bluetooth bench motor,
+not the separate raw MAVLink command/frame endpoints.
 The opaque control ID changes on connection, stop, and lease expiry. Delayed
 commands from a previous control session are rejected, even after a stop has
 completed or the same device has automatically reconnected. Only an explicit
@@ -486,7 +491,16 @@ Marks split the experiment into named segments for
 `analysis/analyze_motor_sessions.py` (`segments`) and
 `analysis/yaw_digital_twin.py` (`--rough-mark` etc.).
 
-`POST /v1/experiment/stop` journals
+Both shutdown endpoints take `{experiment_id}`. `POST /v1/experiment/prepare-stop`
+latches `stopping=true`, blocking all bench-motor starts and renewals, then waits
+for the controlled motor ramp-down and drive-disable write. The latch survives
+request cancellation and shutdown failure; there is no resume operation.
+An unconfirmed disconnected motor prevents shutdown completion. A motor backend
+that has never connected does not prevent an otherwise hardware-free experiment
+from stopping. Retry shutdown after restoring the connection.
+
+The UI uses prepare-stop before waiting for rotor spin-down and applying vehicle
+safe-off. `POST /v1/experiment/stop` repeats the motor shutdown check, then journals
 `experiment.stopped`, then writes every journal record between the two
 markers to `mavlog.json` in the experiment directory. The file includes
 MAVLink rx/tx records and diagnostics. LinkHub writes a `.partial` file first
@@ -600,9 +614,10 @@ succeeds. The UI uses that status, rather than a phone's heartbeat claim, to
 verify recording before enabling arm/motor actions; see
 [LinkHub UI experiments](../linkhub-ui/README.md#experiments).
 
-The server only bounds the time window. It does not enforce arm or motor
-gating, and it does not stop actuators. The UI's experiment controller
-does both before calling stop; see
+The server enforces the Bluetooth bench-motor experiment interlock and stops
+that motor before ending the recording. It does not enforce vehicle arming
+gates, apply vehicle safe-off, or verify mechanical rotor standstill. The UI's
+experiment controller owns those additional checks; see
 [LinkHub UI experiments](../linkhub-ui/README.md#experiments).
 
 ## Generated protocol boundary
