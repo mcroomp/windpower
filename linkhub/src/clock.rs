@@ -31,6 +31,20 @@ pub struct UtcClock {
 
 impl UtcClock {
     #[must_use]
+    pub fn utc_at(&self, instant: Instant) -> Option<u64> {
+        let anchor = (*self.anchor.read().expect("UTC clock lock"))?;
+        if instant >= anchor.instant {
+            anchor
+                .utc_ns
+                .checked_add(u64::try_from(instant.duration_since(anchor.instant).as_nanos()).ok()?)
+        } else {
+            anchor
+                .utc_ns
+                .checked_sub(u64::try_from(anchor.instant.duration_since(instant).as_nanos()).ok()?)
+        }
+    }
+
+    #[must_use]
     pub fn now_ns(&self) -> u64 {
         let anchor = *self.anchor.read().expect("UTC clock lock");
         match anchor {
@@ -285,6 +299,15 @@ pub(crate) mod tests {
             .unwrap();
         let status = clock.synchronize(&sample);
         assert!(status.synchronized());
+        assert_eq!(
+            clone.utc_at(sample.anchor.instant - Duration::from_secs(1)),
+            Some(sample.anchor.utc_ns - 1_000_000_000)
+        );
+        assert_eq!(
+            clone.utc_at(sample.anchor.instant + Duration::from_secs(1)),
+            Some(sample.anchor.utc_ns + 1_000_000_000)
+        );
+        assert!(UtcClock::default().utc_at(Instant::now()).is_none());
         let before = clone.now_ns();
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(clock.now_ns() >= before + 5_000_000);

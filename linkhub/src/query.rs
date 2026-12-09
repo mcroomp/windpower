@@ -135,6 +135,7 @@ struct Message {
     fields: Map<String, Value>,
     sequence: u64,
     ingest_time_ns: u64,
+    event_time: Option<crate::vehicle_clock::EventTime>,
     sim_epoch: u64,
     time_boot_ms: Option<u64>,
     time_quality: Option<String>,
@@ -244,6 +245,7 @@ fn project_messages(records: &[JournalRecord]) -> Vec<Message> {
                 fields: frame.fields.clone(),
                 sequence: record.sequence,
                 ingest_time_ns: record.ingest_time_ns,
+                event_time: record.event_time,
                 sim_epoch: record.sim_clock.epoch,
                 time_boot_ms: record.sim_clock.time_boot_ms,
                 time_quality: record
@@ -270,6 +272,7 @@ fn message_value(message: &Message, field: &str) -> Option<Value> {
         "_t_wall" => Some(json!(message.ingest_time_ns as f64 / 1e9)),
         "_sequence" => Some(json!(message.sequence)),
         "_ingest_time_ns" => Some(json!(message.ingest_time_ns)),
+        "_event_time" => Some(json!(message.event_time)),
         "_sim_epoch" => Some(json!(message.sim_epoch)),
         "_sim_time_boot_ms" => Some(json!(message.time_boot_ms)),
         "_sim_time_quality" => Some(json!(message.time_quality)),
@@ -288,6 +291,7 @@ fn message_json(message: &Message) -> Value {
     );
     object.insert("_sequence".to_owned(), json!(message.sequence));
     object.insert("_ingest_time_ns".to_owned(), json!(message.ingest_time_ns));
+    object.insert("_event_time".to_owned(), json!(message.event_time));
     object.insert("_sim_epoch".to_owned(), json!(message.sim_epoch));
     object.insert("_sim_time_boot_ms".to_owned(), json!(message.time_boot_ms));
     object.insert("_sim_time_quality".to_owned(), json!(message.time_quality));

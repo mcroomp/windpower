@@ -169,6 +169,14 @@ export interface ServiceStatus {
 export interface MessageRecord {
   received_time: string;
   received_time_ns: number;
+  event_time?: {
+    time_ns: number;
+    quality: "synchronized" | "receive_no_source_timestamp" | "receive_acquiring"
+      | "receive_stale" | "receive_no_utc" | "receive_clock_discontinuity";
+    clock_epoch: number;
+    round_trip_ns: number | null;
+    sync_age_ns: number | null;
+  } | null;
   direction: "rx" | "tx";
   system_id: number;
   component_id: number;

@@ -7,6 +7,25 @@ from uuid import UUID
 
 
 @dataclass(frozen=True)
+class EventTime:
+    time_ns: int
+    quality: str
+    clock_epoch: int
+    round_trip_ns: int | None
+    sync_age_ns: int | None
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> EventTime:
+        return cls(
+            time_ns=int(value["time_ns"]),
+            quality=str(value["quality"]),
+            clock_epoch=int(value["clock_epoch"]),
+            round_trip_ns=_optional_int(value["round_trip_ns"]),
+            sync_age_ns=_optional_int(value["sync_age_ns"]),
+        )
+
+
+@dataclass(frozen=True)
 class TelemetryRecord:
     received_time: str
     received_time_ns: int
@@ -17,6 +36,7 @@ class TelemetryRecord:
     fields: dict[str, Any]
     cursor: str
     sim_clock: SimClock
+    event_time: EventTime | None = None
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> TelemetryRecord:
@@ -36,6 +56,11 @@ class TelemetryRecord:
             fields=dict(value["fields"]),
             cursor=str(value["cursor"]),
             sim_clock=SimClock.from_dict(value["sim_clock"]),
+            event_time=(
+                None
+                if value.get("event_time") is None
+                else EventTime.from_dict(value["event_time"])
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:

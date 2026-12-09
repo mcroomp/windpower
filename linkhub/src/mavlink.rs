@@ -6,12 +6,12 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use mavlink_protocol::codec::{
     CodecError, DecodedMessage, FrameReader, MavHeader, MavMessage, decode_raw_bytes,
-    dialect::{HEARTBEAT_DATA, MavAutopilot, MavModeFlag, MavState, MavType},
+    dialect::{HEARTBEAT_DATA, MavAutopilot, MavModeFlag, MavState, MavType, TIMESYNC_DATA},
     json as dialect_json, message_from_fields, serialize_message,
 };
 use serde::Serialize;
@@ -30,6 +30,7 @@ use crate::{
     link_events::{FailureRepeats, LinkEvent, LinkEvents},
     protocol::transport::{BoxFuture, ReceivedMessage, Transport, TransportError},
     records::{Direction, MavlinkFrame, RecordPayload},
+    vehicle_clock::{EventTime, VehicleClock},
 };
 
 pub(crate) const HEARTBEAT_MESSAGE_ID: u32 = 0;
@@ -985,9 +986,32 @@ where
     let mut throughput_tick =
         time::interval_at(now + Duration::from_secs(1), Duration::from_secs(1));
     throughput_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut sync_tick = time::interval_at(now + Duration::from_secs(1), Duration::from_secs(1));
+    sync_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut vehicle_clock = VehicleClock::default();
+    let mut sync_target = None;
 
     let result = loop {
         tokio::select! {
+            _ = sync_tick.tick() => {
+                let target = {
+                    let status = status_tx.borrow();
+                    status.ready.then_some((status.target_system, status.target_component))
+                };
+                if let Some(target) = target {
+                    if sync_target != Some(target) {
+                        vehicle_clock = VehicleClock::default();
+                        sync_target = Some(target);
+                    }
+                    let ts1 = vehicle_clock.request(Instant::now());
+                    let (_, sent_at) = send_typed(
+                        config, journal, &mut writer,
+                        MavMessage::TIMESYNC(TIMESYNC_DATA { tc1: 0, ts1 }),
+                        (None, None), status_tx, tx_sequence,
+                    ).await?;
+                    vehicle_clock.mark_sent(sent_at);
+                }
+            }
             _ = throughput_tick.tick() => {
                 let sampled_at = time::Instant::now();
                 let (rx, tx, rx_messages, tx_messages) = {
@@ -1015,10 +1039,23 @@ where
                 let Some(received_frame) = received_frame else {
                     break Err(LinkError::Receive("MAVLink receive task stopped".to_owned()));
                 };
-                let frame = match received_frame {
+                let mut frame = match received_frame {
                     Ok(frame) => frame,
                     Err(error) => break Err(LinkError::Receive(error)),
                 };
+                let identity = (frame.decoded.system_id, frame.decoded.component_id);
+                let is_target = sync_target == Some(identity);
+                if is_target && let MavMessage::TIMESYNC(reply) = &frame.decoded.message
+                    && reply.tc1 != 0
+                {
+                    vehicle_clock.observe(reply.ts1, reply.tc1, frame.received_at);
+                }
+                let acquiring = VehicleClock::default();
+                let mapper = if is_target { &vehicle_clock } else { &acquiring };
+                frame.event_time = Some(mapper.event_time(
+                    &frame.decoded.name, &frame.decoded.fields,
+                    frame.received_at, frame.received_time_ns, journal.clock(),
+                ));
                 archive_received(
                     config,
                     journal,
@@ -1067,6 +1104,8 @@ where
 struct ReceivedFrame {
     decoded: DecodedMessage,
     received_time_ns: u64,
+    received_at: Instant,
+    event_time: Option<EventTime>,
 }
 
 async fn receive_messages<R>(
@@ -1084,7 +1123,9 @@ async fn receive_messages<R>(
             .await
             .map(|decoded| ReceivedFrame {
                 decoded,
+                received_at: Instant::now(),
                 received_time_ns: clock.now_ns(),
+                event_time: None,
             })
             .map_err(|error| error.to_string());
         let dropped = receiver.take_dropped_frames();
@@ -1110,6 +1151,8 @@ async fn archive_received(
     let ReceivedFrame {
         decoded,
         received_time_ns: now,
+        event_time,
+        ..
     } = frame;
     let frame_bytes = decoded.raw.len() as u64;
     let message_name = decoded.name.clone();
@@ -1126,7 +1169,7 @@ async fn archive_received(
     }
     let record = decoded_frame(&config.id, Direction::Rx, &decoded);
     let journal_sequence = journal
-        .append_received_frame(record, now, time_boot_ms)
+        .append_received_frame(record, now, time_boot_ms, event_time)
         .await?;
     let _ = received.send(Arc::new(ReceivedMessage {
         cursor: format!("v1:{journal_sequence}"),
@@ -1196,7 +1239,7 @@ async fn send_outbound(
     status_tx: &watch::Sender<LinkStatus>,
     tx_sequence: &AtomicU8,
 ) -> Result<u64, LinkError> {
-    match payload {
+    let (sequence, _) = match payload {
         OutboundPayload::Raw(bytes) => send_bytes(config, journal, writer, bytes, status_tx).await,
         OutboundPayload::Message {
             message,
@@ -1214,7 +1257,8 @@ async fn send_outbound(
             )
             .await
         }
-    }
+    }?;
+    Ok(sequence)
 }
 
 async fn send_typed(
@@ -1225,7 +1269,7 @@ async fn send_typed(
     source: (Option<u8>, Option<u8>),
     status_tx: &watch::Sender<LinkStatus>,
     tx_sequence: &AtomicU8,
-) -> Result<u64, LinkError> {
+) -> Result<(u64, Instant), LinkError> {
     let header = MavHeader {
         system_id: source.0.unwrap_or(config.source_system),
         component_id: source.1.unwrap_or(config.source_component),
@@ -1241,13 +1285,14 @@ async fn send_bytes(
     writer: &mut (impl AsyncWrite + Unpin),
     bytes: Vec<u8>,
     status_tx: &watch::Sender<LinkStatus>,
-) -> Result<u64, LinkError> {
+) -> Result<(u64, Instant), LinkError> {
     let decoded = decode_raw_bytes(&bytes)?;
     if decoded.raw != bytes {
         return Err(LinkError::InvalidFrame(
             "frame contains leading or trailing bytes".to_owned(),
         ));
     }
+    let sent_at = Instant::now();
     writer.write_all(&bytes).await?;
     status_tx.send_modify(|status| {
         status.transmitted_bytes += bytes.len() as u64;
@@ -1261,7 +1306,7 @@ async fn send_bytes(
         .append(RecordPayload::MavlinkFrame(frame), None)
         .await?;
     status_tx.send_modify(|status| status.transmitted_messages += 1);
-    Ok(sequence)
+    Ok((sequence, sent_at))
 }
 
 fn decoded_frame(link_id: &str, direction: Direction, decoded: &DecodedMessage) -> MavlinkFrame {
@@ -1316,6 +1361,142 @@ mod tests {
     use uuid::Uuid;
 
     use crate::journal::JournalConfig;
+
+    #[tokio::test]
+    async fn timesync_records_vehicle_event_utc_before_delayed_receipt() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let temp = TempDir::new().unwrap();
+        let (journal, journal_task) =
+            JournalHandle::start(JournalConfig::for_directory(temp.path(), Uuid::new_v4()))
+                .await
+                .unwrap();
+        let ntp = crate::clock::TimeSynchronizer::synchronize(
+            &crate::clock::tests::TestSynchronizer(Ok(5_000_000_000)),
+        )
+        .await
+        .unwrap();
+        journal.clock().synchronize(&ntp);
+        let (expected_tx, expected_rx) = oneshot::channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = server.accept().await.unwrap();
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = FrameReader::new(Box::new(reader));
+            let start = Instant::now();
+            writer
+                .write_all(&autopilot_heartbeat(1, 1, 1))
+                .await
+                .unwrap();
+            let mut count = 0;
+            loop {
+                let incoming = reader.recv().await.unwrap();
+                let MavMessage::TIMESYNC(request) = incoming.message else {
+                    continue;
+                };
+                let vehicle_ns = 10_000_000_000 + start.elapsed().as_nanos() as i64;
+                let response = MavMessage::TIMESYNC(TIMESYNC_DATA {
+                    ts1: request.ts1,
+                    tc1: vehicle_ns,
+                });
+                // Other components and unrelated replies must not establish the mapping.
+                writer
+                    .write_all(&serialize_message(
+                        &MavMessage::TIMESYNC(TIMESYNC_DATA {
+                            ts1: request.ts1,
+                            tc1: vehicle_ns + 50_000_000_000,
+                        }),
+                        MavHeader {
+                            system_id: 2,
+                            component_id: 1,
+                            sequence: 0,
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                writer
+                    .write_all(&serialize_message(
+                        &MavMessage::TIMESYNC(TIMESYNC_DATA {
+                            ts1: request.ts1 + 1,
+                            tc1: vehicle_ns + 50_000_000_000,
+                        }),
+                        MavHeader {
+                            system_id: 1,
+                            component_id: 1,
+                            sequence: 0,
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                writer
+                    .write_all(&serialize_message(
+                        &response,
+                        MavHeader {
+                            system_id: 1,
+                            component_id: 1,
+                            sequence: 0,
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                count += 1;
+                if count == 3 {
+                    let event_at = Instant::now();
+                    let message = message_from_fields(
+                        "ATTITUDE",
+                        &json!({
+                            "time_boot_ms": 10_000 + start.elapsed().as_millis() as u64,
+                            "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
+                            "rollspeed": 0.0, "pitchspeed": 0.0, "yawspeed": 0.0,
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    )
+                    .unwrap();
+                    time::sleep(Duration::from_millis(120)).await;
+                    writer
+                        .write_all(&serialize_message(
+                            &message,
+                            MavHeader {
+                                system_id: 1,
+                                component_id: 1,
+                                sequence: 0,
+                            },
+                        ))
+                        .await
+                        .unwrap();
+                    expected_tx.send(event_at).unwrap();
+                    stop_rx.await.unwrap();
+                    break;
+                }
+            }
+        });
+        let (link, link_task) = start_link(MavlinkLinkConfig::sitl(address), journal.clone());
+        let mut messages = link.subscribe_messages();
+        time::timeout(Duration::from_secs(8), async {
+            while messages.recv().await.unwrap().name != "ATTITUDE" {}
+        })
+        .await
+        .expect("synchronized attitude");
+        let expected = journal.clock().utc_at(expected_rx.await.unwrap()).unwrap();
+        let records = journal.records_after(0).await.unwrap();
+        let record = records.iter().find(|record| matches!(
+            &record.payload, RecordPayload::MavlinkFrame(frame) if frame.message_name == "ATTITUDE"
+        )).unwrap();
+        let event = record.event_time.unwrap();
+        assert_eq!(
+            event.quality,
+            crate::vehicle_clock::TimeQuality::Synchronized
+        );
+        assert!(event.time_ns.abs_diff(expected) < 30_000_000);
+        assert!(record.ingest_time_ns - event.time_ns > 80_000_000);
+        stop_tx.send(()).unwrap();
+        peer.await.unwrap();
+        link_task.abort();
+        journal.shutdown().await.unwrap();
+        journal_task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn receipt_timestamp_precedes_queue_and_archive_processing() {
@@ -1797,12 +1978,13 @@ mod tests {
                 .write_all(&autopilot_heartbeat(1, 1, 1))
                 .await
                 .expect("send vehicle heartbeat");
-            let mut received = [0_u8; 21];
-            socket
-                .read_exact(&mut received)
-                .await
-                .expect("read GCS heartbeat");
-            decode_raw_bytes(&received).expect("GCS heartbeat")
+            let mut reader = FrameReader::new(Box::new(socket));
+            loop {
+                let received = reader.recv().await.expect("read outgoing frame");
+                if received.name == "HEARTBEAT" {
+                    break received;
+                }
+            }
         });
 
         let temp = TempDir::new().expect("temp directory");
