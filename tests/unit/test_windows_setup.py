@@ -25,6 +25,14 @@ def write_cmd(path: Path, source: str) -> None:
     path.write_text(textwrap.dedent(source).lstrip(), encoding="ascii", newline="\r\n")
 
 
+def link_or_copy(source: Path, target: Path) -> None:
+    """Hard links cannot cross drives (e.g. repository on E:, temp on C:)."""
+    try:
+        target.hardlink_to(source)
+    except OSError:
+        shutil.copy2(source, target)
+
+
 @pytest.fixture
 def bootstrap(tmp_path: Path, mock_server_exe: Path) -> tuple[Path, Path, Path, dict[str, str]]:
     project = tmp_path / "project with spaces"
@@ -455,7 +463,7 @@ def test_local_node_installer(
     install = project / ".tools" / "node"
     install.mkdir(parents=True)
     if scenario in ("current", "install-only-existing", "install-only-incomplete"):
-        os.link(node, install / "node.exe")
+        link_or_copy(Path(node), install / "node.exe")
     if scenario in ("current", "install-only-existing"):
         (install / "npm.cmd").write_text("@exit /b 0")
     if scenario in ("upgrade", "checksum", "no-release", "network"):
@@ -505,7 +513,13 @@ def test_local_node_installer(
             $name = [IO.Path]::GetFileNameWithoutExtension($LiteralPath)
             $extracted = Join-Path $DestinationPath $name
             New-Item -ItemType Directory -Path $extracted | Out-Null
-            New-Item -ItemType HardLink -Path (Join-Path $extracted 'node.exe') -Target $env:TEST_NODE | Out-Null
+            $target = Join-Path $extracted 'node.exe'
+            # Hard links cannot cross drives (repository and temp may differ).
+            try {
+                New-Item -ItemType HardLink -Path $target -Target $env:TEST_NODE -ErrorAction Stop | Out-Null
+            } catch {
+                Copy-Item -LiteralPath $env:TEST_NODE -Destination $target
+            }
             '@exit /b 0' | Set-Content (Join-Path $extracted 'npm.cmd')
         }
         & $args[0] -RepoRoot $args[1] -NodeMajor $args[2] `
