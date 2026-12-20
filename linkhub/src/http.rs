@@ -16,7 +16,7 @@ use mavlink_protocol::codec::{dialect::MavCmd, json as dialect_json};
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::Instant;
+use tokio::{io::AsyncReadExt, time::Instant};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 use uuid::Uuid;
 
@@ -235,12 +235,15 @@ pub fn router_with_motor_and_static(
         let snapshot_source = operations
             .clone()
             .map(|operations| Arc::new(operations) as Arc<dyn ExperimentVehicle>);
-        Arc::new(ExperimentStore::new(
-            config.directory,
-            journal.clone(),
-            snapshot_source,
-            config.time_synchronizer,
-        ))
+        Arc::new(
+            ExperimentStore::new(
+                config.directory,
+                journal.clone(),
+                snapshot_source,
+                config.time_synchronizer,
+            )
+            .with_gopro(config.gopro),
+        )
     });
     let router = Router::new()
         .route("/health/live", get(live))
@@ -313,6 +316,25 @@ pub fn router_with_motor_and_static(
         .route("/v1/motor", get(motor_status).put(set_motor))
         .route("/v1/motor/stop", axum::routing::post(stop_motor))
         .route("/v1/experiment", get(experiment_status))
+        .route("/v1/experiment/finalization", get(latest_finalization))
+        .route(
+            "/v1/experiment/{id}/finalization",
+            get(experiment_finalization),
+        )
+        .route(
+            "/v1/experiment/{id}/finalization/retry",
+            axum::routing::post(retry_finalization),
+        )
+        .route(
+            "/v1/experiment/{id}/finalization/cancel",
+            axum::routing::post(cancel_finalization),
+        )
+        .route(
+            "/v1/experiment/{id}/finalization/acknowledge",
+            axum::routing::post(acknowledge_finalization),
+        )
+        .route("/v1/experiment/{id}/files", get(experiment_files))
+        .route("/v1/experiment/{id}/files/{*file}", get(experiment_file))
         .route(
             "/v1/experiment/start",
             axum::routing::post(start_experiment),
@@ -1558,6 +1580,228 @@ async fn experiment_status(State(state): State<Arc<AppState>>) -> Result<Json<Va
     ))
 }
 
+async fn latest_finalization(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let store = require_experiments(&state)?;
+    let exclude = store
+        .active()
+        .filter(|active| !active.stopping)
+        .map(|active| active.id);
+    let finalization = store
+        .artifacts
+        .status
+        .latest(exclude)
+        .await
+        .map_err(ApiError::Conflict)?;
+    Ok(Json(json!({ "finalization": finalization })))
+}
+
+async fn experiment_finalization(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let finalization = require_experiments(&state)?
+        .artifacts
+        .status
+        .get(id)
+        .await
+        .map_err(ApiError::Conflict)?;
+    Ok(Json(json!({ "finalization": finalization })))
+}
+
+async fn retry_finalization(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::spawn(async move {
+        let _operation = state.motor_experiment_operation.lock().await;
+        if require_experiments(&state)?
+            .active()
+            .is_some_and(|active| active.id == id && active.stopping)
+        {
+            stop_experiment_motor(&state, id).await?;
+        }
+        let finalization = require_experiments(&state)?.retry_artifacts(id).await?;
+        Ok(Json(json!({ "finalization": finalization })))
+    })
+    .await
+    .map_err(|error| ApiError::Conflict(format!("Artifact retry task failed: {error}")))?
+}
+
+async fn acknowledge_finalization(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::spawn(async move {
+        let finalization = require_experiments(&state)?
+            .artifacts
+            .status
+            .acknowledge(id)
+            .await
+            .map_err(ApiError::Conflict)?;
+        Ok(Json(json!({ "finalization": finalization })))
+    })
+    .await
+    .map_err(|error| ApiError::Conflict(format!("Artifact acknowledgment task failed: {error}")))?
+}
+
+async fn cancel_finalization(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::spawn(async move {
+        let finalization = require_experiments(&state)?
+            .artifacts
+            .status
+            .cancel(id)
+            .await
+            .map_err(ApiError::Conflict)?;
+        Ok(Json(json!({ "finalization": finalization })))
+    })
+    .await
+    .map_err(|error| ApiError::Conflict(format!("Artifact cancellation task failed: {error}")))?
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn file_url(id: Uuid, path: &std::path::Path) -> String {
+    let mut url = format!("/v1/experiment/{id}/files/");
+    for (index, component) in path.components().enumerate() {
+        if index > 0 {
+            url.push('/');
+        }
+        for byte in component.as_os_str().to_string_lossy().bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+                url.push(char::from(byte));
+            } else {
+                use std::fmt::Write;
+                write!(url, "%{byte:02X}").expect("write string");
+            }
+        }
+    }
+    url
+}
+
+async fn experiment_files(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Html<String>, ApiError> {
+    let job = require_experiments(&state)?
+        .artifacts
+        .status
+        .get(id)
+        .await
+        .map_err(ApiError::NotFound)?;
+    let mut pending = vec![job.directory.clone()];
+    let mut files = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let mut entries = tokio::fs::read_dir(&directory)
+            .await
+            .map_err(|error| ApiError::Conflict(format!("Read saved directory: {error}")))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| ApiError::Conflict(format!("Read saved directory: {error}")))?
+        {
+            let kind = entry
+                .file_type()
+                .await
+                .map_err(|error| ApiError::Conflict(error.to_string()))?;
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                files.push(
+                    entry
+                        .path()
+                        .strip_prefix(&job.directory)
+                        .expect("contained entry")
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    files.sort();
+    let mut html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Saved experiment data</title><h1>{}</h1><p>{}</p><ul>",
+        escape_html(&job.name),
+        escape_html(&job.directory.display().to_string()),
+    );
+    for file in files {
+        html.push_str(&format!(
+            "<li><a href=\"{}\">{}</a></li>",
+            file_url(id, &file),
+            escape_html(&file.display().to_string())
+        ));
+    }
+    html.push_str("</ul>");
+    Ok(Html(html))
+}
+
+async fn experiment_file(
+    State(state): State<Arc<AppState>>,
+    Path((id, file)): Path<(Uuid, String)>,
+) -> Result<Response, ApiError> {
+    if file.contains(['\\', ':'])
+        || std::path::Path::new(&file)
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(ApiError::BadRequest("Invalid artifact path".into()));
+    }
+    let job = require_experiments(&state)?
+        .artifacts
+        .status
+        .get(id)
+        .await
+        .map_err(ApiError::NotFound)?;
+    let root = tokio::fs::canonicalize(&job.directory)
+        .await
+        .map_err(|error| ApiError::NotFound(error.to_string()))?;
+    let path = tokio::fs::canonicalize(root.join(&file))
+        .await
+        .map_err(|error| ApiError::NotFound(error.to_string()))?;
+    if !path.starts_with(&root) {
+        return Err(ApiError::BadRequest(
+            "Artifact is outside its experiment directory".into(),
+        ));
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| ApiError::NotFound(error.to_string()))?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|error| ApiError::Conflict(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(ApiError::BadRequest("Artifact must be a file".into()));
+    }
+    let stream = futures_util::stream::try_unfold(file, |mut file| async move {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let count = file.read(&mut buffer).await?;
+        if count == 0 {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            buffer.truncate(count);
+            Ok(Some((buffer, file)))
+        }
+    });
+    Response::builder()
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header("Content-Length", metadata.len())
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from_stream(stream))
+        .map_err(|error| ApiError::Conflict(error.to_string()))
+}
+
 #[derive(Debug, Deserialize)]
 struct StartExperimentRequest {
     name: String,
@@ -1571,15 +1815,19 @@ async fn start_experiment(
     State(state): State<Arc<AppState>>,
     Json(request): Json<StartExperimentRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let _operation = state.motor_experiment_operation.lock().await;
-    let active = require_experiments(&state)?
-        .start(
-            &request.name,
-            &request.description,
-            request.telemetry_profile.as_deref(),
-        )
-        .await?;
-    Ok(Json(json!({ "active": active })))
+    tokio::spawn(async move {
+        let _operation = state.motor_experiment_operation.lock().await;
+        let active = require_experiments(&state)?
+            .start(
+                &request.name,
+                &request.description,
+                request.telemetry_profile.as_deref(),
+            )
+            .await?;
+        Ok(Json(json!({ "active": active })))
+    })
+    .await
+    .map_err(|error| ApiError::Conflict(format!("Experiment startup task failed: {error}")))?
 }
 
 #[derive(Debug, Deserialize)]
@@ -1638,6 +1886,17 @@ async fn stop_experiment(
 ) -> Result<Json<Value>, ApiError> {
     tokio::spawn(async move {
         let _operation = state.motor_experiment_operation.lock().await;
+        if require_experiments(&state)?
+            .active()
+            .is_some_and(|active| active.id != request.experiment_id)
+        {
+            return Err(ExperimentError::Changed.into());
+        }
+        if let Some(saved) = require_experiments(&state)?.saved(request.experiment_id) {
+            return Ok(Json(
+                serde_json::to_value(saved).expect("saved experiment is serializable"),
+            ));
+        }
         stop_experiment_motor(&state, request.experiment_id).await?;
         let saved = require_experiments(&state)?.stop().await?;
         Ok(Json(
@@ -1677,17 +1936,18 @@ async fn camera_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>
     });
     let active = store.active();
     let videos = match &active {
-        Some(active) => store.videos(active.id).await,
+        Some(active) => store.cameras.videos(active.id).await,
         None => Vec::new(),
     };
     Ok(Json(json!({
         "url": url,
         "reason": reason,
         "qr_svg": qr_svg,
-        "phones": store.cameras(),
+        "phones": store.cameras.connected(),
         "experiment_id": active.map(|active| active.id),
         "videos": videos,
         "now_ns": state.journal.now_ns(),
+        "gopro": store.recorder.check_status(store.active()).await,
     })))
 }
 
@@ -1705,13 +1965,14 @@ async fn camera_heartbeat(
     Path(stream): Path<String>,
     Json(heartbeat): Json<CameraHeartbeat>,
 ) -> Result<Json<Value>, ApiError> {
-    let active = require_experiments(&state)?.camera_heartbeat(
+    let store = require_experiments(&state)?;
+    store.cameras.heartbeat(
         &stream,
         &heartbeat.label,
         heartbeat.recording,
         heartbeat.capture,
     )?;
-    Ok(Json(json!({ "active": active })))
+    Ok(Json(json!({ "active": store.active() })))
 }
 
 async fn camera_preview(
@@ -1719,7 +1980,8 @@ async fn camera_preview(
     Path(stream): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let phone = require_experiments(&state)?
-        .camera(&stream)
+        .cameras
+        .phone(&stream)
         .ok_or_else(|| ApiError::NotFound("Camera is not connected".to_owned()))?;
     let image = phone.capture.and_then(|capture| capture.preview);
     Ok((
@@ -1732,7 +1994,7 @@ async fn camera_disconnect(
     State(state): State<Arc<AppState>>,
     Path(stream): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let removed = require_experiments(&state)?.camera_disconnect(&stream);
+    let removed = require_experiments(&state)?.cameras.disconnect(&stream);
     Ok(Json(json!({ "removed": removed })))
 }
 
@@ -1755,6 +2017,7 @@ async fn upload_video_chunk(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
     let video = require_experiments(&state)?
+        .cameras
         .append_video(id, &stream, query.seq, query.last, content_type, &body)
         .await?;
     Ok(Json(
@@ -1950,6 +2213,125 @@ mod tests {
     fn csv_app(journal: JournalHandle) -> Router {
         let mapping = CsvMapping::from_json(include_str!("../csv-map.json")).expect("CSV mapping");
         router_with_motor_and_static(journal, None, None, None, None, false, Some(mapping))
+    }
+
+    #[tokio::test]
+    async fn repeated_stop_joins_saved_job_and_directory_links_download_only_run_artifacts() {
+        let temp = TempDir::new().unwrap();
+        let (journal, journal_task) = JournalHandle::start(JournalConfig::for_directory(
+            temp.path().join("journal"),
+            Uuid::new_v4(),
+        ))
+        .await
+        .unwrap();
+        let app = router_with_motor_and_static(
+            journal,
+            None,
+            None,
+            Some(ExperimentConfig {
+                directory: temp.path().join("experiments"),
+                camera: None,
+                gopro: None,
+                time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
+            }),
+            None,
+            false,
+            None,
+        );
+        let (code, started) = json_response(
+            &app,
+            Request::post("/v1/experiment/start")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"<Run>"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let id = started["active"]["id"].as_str().unwrap();
+        let (code, pending) = json_response(
+            &app,
+            Request::get("/v1/experiment/finalization")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(pending["finalization"].is_null());
+        let stop_request = || {
+            Request::post("/v1/experiment/stop")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"experiment_id": id}).to_string()))
+                .unwrap()
+        };
+        let (code, saved) = json_response(&app, stop_request()).await;
+        assert_eq!(code, StatusCode::OK);
+        let (code, finishing) = json_response(
+            &app,
+            Request::get("/v1/experiment/finalization")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(finishing["finalization"]["experiment_id"], id);
+        let original = tokio::fs::read(saved["path"].as_str().unwrap())
+            .await
+            .unwrap();
+        let (code, repeated) = json_response(&app, stop_request()).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(repeated, saved);
+        assert_eq!(
+            tokio::fs::read(saved["path"].as_str().unwrap())
+                .await
+                .unwrap(),
+            original
+        );
+
+        let index = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/experiment/{id}/files"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(index.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(index.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("&lt;Run&gt;"));
+        assert!(html.contains(&format!("/v1/experiment/{id}/files/mavlog.json")));
+        let file = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/experiment/{id}/files/mavlog.json"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(file.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(file.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            original.as_slice()
+        );
+        let (code, _) = json_response(
+            &app,
+            Request::get(format!("/v1/experiment/{id}/files/%2e%2e%5csecret.yaml",))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        journal_task.abort();
     }
 
     fn csv_post(filename: &str, body: impl Into<Body>) -> Request<Body> {
@@ -2244,6 +2626,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn experiment_start_survives_a_disconnected_http_client() {
+        #[derive(Debug)]
+        struct DelayedClock {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl crate::clock::TimeSynchronizer for DelayedClock {
+            async fn synchronize(&self) -> Result<crate::clock::TimeSample, String> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                crate::clock::tests::TestSynchronizer(Ok(0))
+                    .synchronize()
+                    .await
+            }
+        }
+        let temp = TempDir::new().unwrap();
+        let (journal, journal_task) = JournalHandle::start(JournalConfig::for_directory(
+            temp.path().join("journal"),
+            Uuid::new_v4(),
+        ))
+        .await
+        .unwrap();
+        let clock = Arc::new(DelayedClock {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let app = router_with_motor_and_static(
+            journal.clone(),
+            None,
+            None,
+            Some(ExperimentConfig {
+                directory: temp.path().join("experiments"),
+                gopro: None,
+                time_synchronizer: clock.clone(),
+                camera: None,
+            }),
+            None,
+            false,
+            None,
+        );
+        let request = Request::post("/v1/experiment/start")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"name":"Disconnected start"}"#))
+            .unwrap();
+        let client = tokio::spawn(app.clone().oneshot(request));
+        tokio::time::timeout(std::time::Duration::from_secs(3), clock.entered.notified())
+            .await
+            .unwrap();
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        clock.release.notify_one();
+        let active = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let (_, status) = json_response(
+                    &app,
+                    Request::get("/v1/experiment").body(Body::empty()).unwrap(),
+                )
+                .await;
+                if !status["active"].is_null() {
+                    break status["active"].clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(active["name"], "Disconnected start");
+        assert!(
+            std::path::Path::new(active["directory"].as_str().unwrap())
+                .join("finalization.json")
+                .exists()
+        );
+        journal.shutdown().await.unwrap();
+        journal_task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn camera_urls_use_local_hostname_for_wildcard_listeners() {
         let temp = TempDir::new().expect("temp directory");
         let config = JournalConfig::for_directory(temp.path().join("journal"), Uuid::new_v4());
@@ -2267,6 +2727,7 @@ mod tests {
                 None,
                 Some(ExperimentConfig {
                     directory: temp.path().join("experiments"),
+                    gopro: None,
                     time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
                     camera: Some(CameraConfig {
                         address: listen.parse().unwrap(),
@@ -2301,6 +2762,7 @@ mod tests {
             None,
             Some(ExperimentConfig {
                 directory: temp.path().join("experiments"),
+                gopro: None,
                 time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
                 camera: Some(CameraConfig {
                     address: "192.168.1.20".parse().unwrap(),
@@ -2321,7 +2783,7 @@ mod tests {
             Request::post("/v1/camera/phone1/heartbeat")
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"label":"Tripod","recording":{recording},"capture":{{"width":1280,"height":720,"frame_rate":60,"preview":"data:image/jpeg;base64,/9j/2Q=="}}}}"#
+                    r#"{{"label":"Tripod","recording":{recording},"capture":{{"width":1280,"height":720,"frame_rate":60,"mime_type":"video/mp4;codecs=avc1.42E01E","video_bits_per_second":12000000,"preview":"data:image/jpeg;base64,/9j/2Q=="}}}}"#
                 )))
                 .unwrap()
         };
@@ -2338,7 +2800,8 @@ mod tests {
         assert_eq!(camera["phones"][0]["label"], "Tripod");
         assert_eq!(
             camera["phones"][0]["capture"],
-            json!({"width": 1280, "height": 720, "frame_rate": 60.0})
+            json!({"width": 1280, "height": 720, "frame_rate": 60.0,
+                "mime_type": "video/mp4;codecs=avc1.42E01E", "video_bits_per_second": 12000000})
         );
         let (status, preview) = json_response(
             &app,
@@ -2413,7 +2876,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(video["file"], "video-phone1.webm");
         assert_eq!(video["finished"], false);
-        let (status, rejected) = json_response(
+        let (status, saved) = json_response(
             &app,
             Request::post(format!("/v1/experiment/{id}/video/phone1?seq=1&final=true"))
                 .header(CONTENT_TYPE, "video/webm;codecs=vp8")
@@ -2421,8 +2884,10 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(rejected["error"], "video_finalize_failed");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["bytes"], 6);
+        assert_eq!(saved["chunks"], 2);
+        assert_eq!(saved["finished"], false);
         let (status, rejected) = json_response(
             &app,
             Request::post(format!("/v1/experiment/{id}/video/phone2?seq=3"))

@@ -63,7 +63,7 @@
 "use strict";
 const CHUNK_MS = 2000;
 const HEARTBEAT_MS = 1500;
-const MIME_TYPES = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm", "video/mp4"];
+const MIME_TYPES = ["video/mp4", "video/webm", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus"];
 const randomHex = (bytes) => Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
 const deviceId = localStorage.getItem("linkhub-camera-id") || randomHex(4);
 localStorage.setItem("linkhub-camera-id", deviceId);
@@ -175,14 +175,15 @@ function enqueue(rec, blob, final) {
 }
 
 function startRecording(experiment) {
-  const mimeType = MIME_TYPES.find((type) => MediaRecorder.isTypeSupported(type)) || "";
-  const media = new MediaRecorder(mediaStream, mimeType ? { mimeType, videoBitsPerSecond: 4_000_000 } : {});
+  const mimeType = MIME_TYPES.find((type) => MediaRecorder.isTypeSupported(type));
+  if (!mimeType) throw new Error("This browser does not support MP4 or WebM recording.");
+  const media = new MediaRecorder(mediaStream, { mimeType });
   // A fresh stream id per recording keeps a reloaded page from colliding with its earlier file.
   const rec = {
     experimentId: experiment.id,
     name: experiment.name,
     stream: `${deviceId}-${randomHex(2)}`,
-    contentType: media.mimeType || mimeType || "video/mp4",
+    contentType: media.mimeType || mimeType,
     nextSeq: 0,
     uploaded: 0,
     bytes: 0,
@@ -228,7 +229,11 @@ async function sendHeartbeat() {
     if (recording && (!active || active.id !== recording.experimentId)) {
       stopRecording();
     } else if (!recorder && mediaStream && !configuringCamera && active && !rejected.has(active.id)) {
-      startRecording(active);
+      try {
+        startRecording(active);
+      } catch (error) {
+        show(`Video recording could not start: ${errorDetail(error)}`, true);
+      }
     }
   } catch (error) {
     if (!disconnecting) show(`LinkHub unreachable: ${error.message}`, true);
@@ -265,6 +270,8 @@ function captureDetails() {
     width: settings.width ?? null,
     height: settings.height ?? null,
     frame_rate: settings.frameRate ?? null,
+    mime_type: recorder?.mimeType || null,
+    video_bits_per_second: recorder?.videoBitsPerSecond ?? null,
     preview: image,
   };
 }

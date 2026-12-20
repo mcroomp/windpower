@@ -1,0 +1,17 @@
+# Copy to linkhub.local.yaml (gitignored); keep camera credentials local.
+connection: auto
+listen: 0.0.0.0
+port: 8999
+https_port: 9443
+data_dir: simulation\logs\linkhub
+static_dir: linkhub-ui\dist
+motor_name_prefix: BLDC
+no_cache: true
+
+gopro:
+  enabled: true
+  model: hero3
+  host: 10.5.5.9
+  token: ""
+  # Omit preset to retain the camera's existing video settings.
+  preset: 720p120

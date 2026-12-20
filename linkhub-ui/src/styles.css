@@ -270,6 +270,16 @@ h2 {
   background: rgba(3, 6, 12, 0.7);
 }
 
+.experiment-startup li {
+  margin-bottom: 12px;
+}
+
+.experiment-startup progress {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+}
+
 .experiment-dialog p {
   color: #aebdd2;
   font-size: 13px;
@@ -1433,3 +1443,12 @@ output[data-panel-summary],
 @container (max-height: 350px) {
   .telemetry-overlay { font-size: 10px; line-height: 1.5; padding: 6px 8px; }
 }
+/* Server-owned finalization remains visible through late media/log completion. */
+.experiment-finalization { width: min(42rem, 90vw); max-height: 85vh; overflow: auto; }
+.experiment-finalization::backdrop { background: #000a; }
+.experiment-finalization ul { padding-left: 1.4rem; }
+.experiment-finalization button { margin: .4rem .4rem .4rem 0; }
+.experiment-finalization a:not([hidden]) { display: block; margin: .8rem 0; }
+.experiment-finalization progress { max-width: 100%; }
+.experiment-finalization .artifact-failed p, .experiment-finalization [role="alert"] { color: #ff9a8b; }
+.finalization-destination { overflow-wrap: anywhere; }

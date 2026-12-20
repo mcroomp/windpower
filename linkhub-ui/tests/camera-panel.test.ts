@@ -31,10 +31,11 @@ function setup() {
   const dialog = Object.assign(new Element(), { querySelector: element });
   vi.stubGlobal("document", { createElement: (tag: string) => tag === "dialog" ? dialog : new Element() });
   const status: CameraStatus = {
+    gopro: { enabled: false, model: null, state: "disabled", error: null },
     url: null, reason: null, qr_svg: null, experiment_id: null, videos: [], now_ns: 0,
     phones: [{
       stream: "phone-1", label: "Tripod", recording: null, last_seen_ns: 0,
-      capture: { width: 1280, height: 720, frame_rate: 59.94 },
+      capture: { width: 1280, height: 720, frame_rate: 59.94, mime_type: null, video_bits_per_second: null },
     }],
   };
   const api = {
@@ -65,6 +66,32 @@ afterEach(() => {
 });
 
 describe("camera dialog previews", () => {
+  it("displays reported codec and selected bitrate without guessing an unreported codec", async () => {
+    const { panel, status, element, open } = setup();
+    const capture = status.phones[0]!.capture!;
+    capture.mime_type = 'video/mp4;codecs="avc1.42E01E,mp4a.40.2"';
+    capture.video_bits_per_second = 12_000_000;
+    await open();
+    let text = element("#camera-phones").children[0]!.children[0]!.textContent;
+    expect(text).toContain("12,000,000 bits per second (encoder target)");
+    expect(text).toContain("codec: avc1.42E01E,mp4a.40.2");
+    capture.mime_type = "video/mp4";
+    await open();
+    text = element("#camera-phones").children[0]!.children[0]!.textContent;
+    expect(text).toContain("codec: not reported by browser");
+    panel.dispose();
+  });
+
+  it("counts required GoPro cameras and displays their recording failures without requesting a phone preview", async () => {
+    const { panel, status, element, api, open } = setup();
+    status.phones = [];
+    status.experiment_id = "run";
+    status.gopro = { enabled: true, model: "hero3", state: "failed", error: "SD full" };
+    await open();
+    expect(element("#camera-phones").children.at(-1)?.textContent).toContain("GoPro (hero3): failed — SD full");
+    expect(api.cameraPreview).not.toHaveBeenCalled();
+    panel.dispose();
+  });
   it("shows capture metadata and fetches previews only after selecting a camera", async () => {
     const { panel, api, element, dialog, open, select } = setup();
     await open();

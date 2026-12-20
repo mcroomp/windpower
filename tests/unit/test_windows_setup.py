@@ -208,7 +208,6 @@ def test_esp_launcher_configures_csv_and_preserves_configured_connection(
     write_cmd(project / "run_linkhub_ui.cmd", r"""
         @echo off
         echo launcher %*>>"%MOCK_LOG%"
-        echo mapping %LINKHUB_CSV_MAP%>>"%MOCK_LOG%"
         exit /b 17
     """)
     result = run_script(bootstrap, "run_linkhub_esp.cmd", "--configure-firewall", "--build")
@@ -220,8 +219,7 @@ def test_esp_launcher_configures_csv_and_preserves_configured_connection(
         assert "LinkHub was not started" in result.stdout
     else:
         assert result.returncode == 17
-        assert calls[1] == 'launcher --configure-firewall --build "tcp:flight-controller.example:5760" auto 8999'
-        assert calls[2] == f"mapping {project / 'linkhub' / 'csv-map.json'}"
+        assert calls[1] == f'launcher --csv-map "{project / "linkhub" / "csv-map.json"}" --configure-firewall --build "tcp:flight-controller.example:5760" auto 8999'
 
 
 @WINDOWS_ONLY
@@ -754,20 +752,26 @@ def test_launcher_rebuilds_incompatible_binary_before_starting(
 
 
 @WINDOWS_ONLY
-def test_launcher_preserves_environment_defaults_and_explicit_baud(
+def test_launcher_uses_local_yaml_and_explicit_overrides_without_environment_defaults(
     bootstrap: tuple[Path, Path, Path, dict[str, str]],
 ):
     server_artifacts(bootstrap)
+    project = bootstrap[0]
+    config = project / "linkhub.local.yaml"
+    config.write_text("connection: auto\nport: 9000\n", encoding="ascii")
     bootstrap[3].update({
         "LINKHUB_CONNECTION": "COM42",
         "LINKHUB_BAUD": "115200",
         "LINKHUB_PORT": "9124",
     })
-    result = run_script(bootstrap, "run_linkhub_ui.cmd")
+    result = run_script(bootstrap, "run_linkhub_ui.cmd", "COM43", "57600", "9125")
     assert result.returncode == 7
-    assert '--connection "COM42"' in result.stdout
-    assert '--baud "115200"' in result.stdout
-    assert '--port "9124"' in result.stdout
+    assert f'--config "{config}"' in result.stdout
+    assert '--connection "COM43"' in result.stdout
+    assert '--baud "57600"' in result.stdout
+    assert '--port "9125"' in result.stdout
+    assert "COM42" not in result.stdout
+    assert "--listen" not in result.stdout
     assert not commands(bootstrap)
 
 
@@ -789,7 +793,7 @@ def test_launcher_configures_firewall_only_when_requested(
     assert len(calls) == 1
     assert f'-File "{project / "scripts" / "configure_linkhub_firewall.ps1"}"' in calls[0]
     assert f'-ProgramPath "{project / "linkhub" / "target" / "release" / "linkhub.exe"}"' in calls[0]
-    assert '-HttpPort "9123" -HttpsPort "9444"' in calls[0]
+    assert '-HttpPort "9123" -HttpsPort "9443"' in calls[0]
     assert ("MOCK_SERVER" in result.stdout) is not fails
     if fails:
         assert "Firewall configuration failed or was cancelled" in result.stdout

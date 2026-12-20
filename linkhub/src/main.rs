@@ -29,6 +29,8 @@ use tokio::{
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+mod configuration;
+
 #[derive(Debug, Parser)]
 #[command(name = "linkhub", about = "Transport and diagnostic gateway")]
 struct Args {
@@ -43,11 +45,11 @@ enum Command {
         /// MAVLink endpoint: `tcp:IP:PORT`, `udp:IP:PORT` (remote peer),
         /// `udpin:IP:PORT` (local listener), `ble:DEVICE_NAME_OR_ADDRESS`, or `auto`
         /// to discover a serial port by scanning for a MAVLink heartbeat.
-        #[arg(long, env = "LINKHUB_CONNECTION", default_value = "auto")]
+        #[arg(long, default_value = "auto")]
         connection: String,
         /// Exclusive DroneBridge HTTP origin. Clear ALL UDP clients, including the
         /// saved target, after this check. Requires a udp: remote-peer connection.
-        #[arg(long, env = "LINKHUB_DRONEBRIDGE_URL")]
+        #[arg(long)]
         dronebridge_url: Option<String>,
         /// Restrict serial discovery to one baud rate.
         #[arg(long)]
@@ -60,16 +62,19 @@ enum Command {
         timeout_ms: u64,
     },
     Serve {
+        /// Local YAML service configuration, including optional camera credentials.
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// MAVLink endpoint: `tcp:IP:PORT`, `udp:IP:PORT` (remote peer),
         /// `udpin:IP:PORT` (local listener), `ble:DEVICE_NAME_OR_ADDRESS` for
         /// DroneBridge BLE, or `auto` (the default) to discover a serial port
         /// by scanning for a MAVLink heartbeat. Any other value is treated as
         /// a serial port name that *restricts* the scan (e.g. `COM7`).
-        #[arg(long, env = "LINKHUB_CONNECTION", default_value = "auto")]
+        #[arg(long, default_value = "auto")]
         connection: String,
         /// Exclusive DroneBridge HTTP origin. Clear ALL UDP clients, including the
         /// saved target, on graceful stop. Requires a udp: remote-peer connection.
-        #[arg(long, env = "LINKHUB_DRONEBRIDGE_URL")]
+        #[arg(long)]
         dronebridge_url: Option<String>,
         #[arg(long, default_value = "127.0.0.1")]
         listen: String,
@@ -82,14 +87,14 @@ enum Command {
         /// Also serve the API and UI over HTTPS on this port with a
         /// self-signed certificate kept in `<data-dir>/tls/`. Phone camera
         /// pages need HTTPS; use with `--listen 0.0.0.0` for LAN phones.
-        #[arg(long, env = "LINKHUB_HTTPS_PORT")]
+        #[arg(long)]
         https_port: Option<u16>,
         #[arg(long, default_value = "linkhub-data")]
         data_dir: PathBuf,
-        #[arg(long, env = "LINKHUB_STATIC_DIR")]
+        #[arg(long)]
         static_dir: Option<PathBuf>,
         /// Runtime source and column mapping for the generic CSV upload endpoint.
-        #[arg(long, env = "LINKHUB_CSV_MAP")]
+        #[arg(long)]
         csv_map: Option<PathBuf>,
         /// Send `Cache-Control: no-store` on every response so browsers
         /// always load the latest rebuilt UI.
@@ -135,7 +140,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    match Args::parse().command {
+    let (args, gopro) = match configuration::parse(std::env::args_os().collect()) {
+        Ok(configuration) => configuration,
+        Err(error) => match error.downcast::<clap::Error>() {
+            Ok(error) => error.exit(),
+            Err(error) => return Err(error),
+        },
+    };
+    match args.command {
         Command::Query(args) => linkhub::query::execute(args).await?,
         Command::TestConnection {
             connection,
@@ -152,6 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{result}");
         }
         Command::Serve {
+            config: _,
             connection,
             dronebridge_url,
             listen,
@@ -256,6 +269,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 motor.clone(),
                 Some(ExperimentConfig {
                     directory: data_dir.join("experiments"),
+                    gopro,
                     camera: https_port.map(|https_port| CameraConfig {
                         address: advertised_address,
                         https_port,

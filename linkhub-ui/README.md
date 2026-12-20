@@ -117,7 +117,7 @@ explicitly marked **timing unavailable** and excluded from plots and averages,
 never silently assigned host receipt times. Restart/source changes clear history.
 Journal errors retain already plotted data with an explicit error.
 
-Enable the receiver with `LINKHUB_CSV_MAP` or `--csv-map`; see
+Enable the receiver with YAML `csv_map` or `--csv-map`; see
 [CSV ingestion and the ESP32 example](../linkhub/README.md#generic-csv-ingestion).
 
 ## Build and launch
@@ -243,6 +243,9 @@ controllers contain no simulated vehicle behavior or relaxed readiness gates.
 The shared experiment result accepts a null artifact path for a backend that
 finishes without saving, so the terminal does not claim a file was created or
 poll for nonexistent onboard downloads.
+The demo finalization dialog reports a simulated journal completion and explicitly
+skipped phone, GoPro and onboard-log tasks. Its destination says no experiment
+data was saved; acknowledgment clears only browser-memory status.
 
 The checked-in recording supplies initial parameter values, with explicit
 safe-off and short simulated runup overrides. Hardware journal samples informed
@@ -363,11 +366,14 @@ after changing the UI dependency manifests.
 The launcher also runs setup automatically when either build artifact is
 missing or the existing LinkHub binary rejects the launcher's arguments. It
 checks argument compatibility with `serve --help` before opening connections.
-With compatible artifacts present, a normal launch needs no Python or uv.
+With compatible artifacts present, a camera-disabled launch needs no Python or uv.
+The optional GoPro worker requires the repository's uv-managed Python environment.
 
 `run_linkhub_ui.cmd` also:
 
-- accepts `LINKHUB_CONNECTION`, `LINKHUB_BAUD`, and `LINKHUB_PORT`;
+- accepts `--config FILE`, or discovers `linkhub.local.yaml`; explicit positional
+  connection, baud and port arguments override its settings. See
+  [local YAML configuration](../linkhub/README.md#local-yaml-configuration);
 - leaves baud unrestricted by default so LinkHub probes
   `115200,57600,38400,19200,9600` and can move between native USB and a
   telemetry radio; set a numeric baud only when intentionally restricting the
@@ -464,6 +470,12 @@ Failed checks do not end the experiment; Stop still performs the normal
 shutdown and saves the journal. In the terminal or CLI, `experiment status`
 reports the snapshot and `video_check` together.
 The controller rechecks cameras on status refresh and before arm/motor actions.
+An enabled GoPro is a required camera: only LinkHub's verified `recording`
+state permits readiness. Starting, idle, disabled-after-enablement, or failed
+states keep new arm/motor actions locked, even with no phones connected.
+The UI shows the configured model and errors without assuming HERO3-specific
+protocol details; camera adapters, network access and credentials stay on the
+LinkHub host (see [GoPro ownership](../design/linkhub.md)).
 Missing phones, finished recordings, or video with no new chunk for 10 s
 block new arm and motor starts until verification recovers. They do not
 interrupt lease renewals for a motor already running in the same experiment.
@@ -497,7 +509,34 @@ without sending hardware commands. Initial MAVLink status has no mode flags
 until a heartbeat arrives; absence of telemetry is not a disarm confirmation
 for a previously connected vehicle.
 
-If a step fails, for example the rotor is still turning or the motor stop
+Stop immediately opens a finalization dialog. It first shows the existing
+motor ramp-down, rotor spin-down and safe-off stages, then the server's artifact
+tasks: journal, expected phone streams, GoPro and onboard logs. Known byte totals
+use determinate progress; unknown totals remain explicitly indeterminate.
+Phones remain pending until their final chunks are finalized, and log downloads
+can continue after the active experiment is cleared.
+
+The dialog stays open through completion and retains the filesystem destination,
+an **Open saved data directory** link to LinkHub's browsable experiment files, and any
+artifact errors until **Acknowledge / close** succeeds. **Retry failed artifacts**
+uses only the server artifact retry endpoint; it never repeats physical Stop,
+starts a recording or rewrites a completed journal. A failed safety shutdown
+instead offers **Retry safety shutdown**, preserving the original stop sequence.
+One **Cancel remaining tasks** button appears while finalization is incomplete.
+It requests cancellation of the whole job, including during protected phases;
+the server defers cancellation until those phases finish safely.
+It cancels remaining uploads/downloads together, never individual
+rows or motor shutdown, safe-off, journal saving or GoPro shutter stop. Protected
+phases must finish. Already saved files remain, and status polling continues until
+all tasks settle. Cancelled tasks retain their received-byte counts and can be
+retried if the server marks them retryable. The server persists `cancel_requested`;
+the disabled **Cancellation requested** state survives browser reload.
+Save-response/status failures remain explicit and block dismissal; **Retry
+status** reconnects without assuming completion. Reload resumes the latest
+unacknowledged finalization from LinkHub. New local starts wait for acknowledgment;
+the server separately gates shared camera/phone resources until released.
+
+If a safety step fails, for example the rotor is still turning or the motor stop
 times out, the experiment stays open with motor starts locked so you can press
 **Retry stop**. Reloading preserves the server's shutdown latch. See the
 [server interlock and physical-stop limitations](../design/linkhub.md#bluetooth-bench-motor).

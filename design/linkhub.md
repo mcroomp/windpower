@@ -51,7 +51,7 @@ DroneBridge registration and listener setup.
 
 ### Exclusive DroneBridge UDP lifecycle
 
-`--dronebridge-url` (or `LINKHUB_DRONEBRIDGE_URL`) is an explicit **exclusive-use** option, accepted only
+`--dronebridge-url` (or YAML `dronebridge_url`) is an explicit **exclusive-use** option, accepted only
 with a remote-peer `udp:` connection. It queries the bridge's client list
 before startup. On graceful service exit, LinkHub stops its transport writer,
 clears **all** bridge UDP clients including the saved target, and queries the
@@ -123,7 +123,7 @@ source_sequence)`. A diagnostic operation can reference the exact MAVLink RX or
 TX sequences that caused it.
 
 LinkHub can optionally serve compiled static browser assets from the directory
-configured by `--static-dir` or `LINKHUB_STATIC_DIR`. Static serving is a
+configured by `--static-dir` or YAML `static_dir`. Static serving is a
 deployment convenience only: browser applications still use the same finite
 HTTP/JSON API.
 
@@ -387,6 +387,20 @@ directory or text file cannot be created, start fails and no experiment
 begins. The returned experiment includes `directory`, `telemetry_profile`,
 `snapshot`, `clock_sync` and monotonic `elapsed_ns`.
 
+The UI shows a startup modal while the request and readiness checks run, with
+indeterminate progress bars for pending tasks (not estimated percentages). It
+closes automatically only after synchronized clock, completed vehicle snapshot,
+and verified connected camera recordings (or a confirmed absence of cameras).
+Failed checks remain visible; the operator can close the dialog or stop the
+experiment, while arming and motor starts remain locked.
+The UI reserves startup before checking previous finalization, so concurrent
+Start or Stop actions cannot race that check. A failed experiment-status poll
+invalidates cached readiness until a fresh successful check. Once the server
+accepts startup, disconnecting the HTTP client does not cancel it; reconnect
+and inspect the active experiment rather than assuming the request failed.
+GoPro startup reserves its operation lock before scheduling the background
+request, so an immediate Stop cannot overtake it and leave a late recording.
+
 #### Experiment clock
 
 `linkhub/src/clock.rs` queries three NTP pool servers concurrently using
@@ -525,6 +539,98 @@ after the experiment window. ArduPilot serves logs
 only while disarmed, and a large log over a telemetry radio can take a long
 time; cancel the transfer if it is not needed.
 
+#### Artifact finalization
+
+`experiment.rs` owns the named run, UTC/journal boundaries and lifecycle
+serialization, not camera protocols or transfer behavior. Its domain owners are:
+
+- `experiment/camera.rs`: phone registration, expected recordings, upload sessions,
+  grace periods and remux/publication.
+- `experiment/gopro.rs`: the host worker boundary (YAML-configured subprocess
+  protocol); `experiment/gopro_camera.rs` owns the recording's serialized
+  start/status/stop lifecycle.
+- `experiment/snapshot.rs`: start-of-run firmware, parameter and script capture;
+  `experiment/vehicle.rs` implements its vehicle-operation boundary.
+- `experiment/artifacts.rs`: composition and retry dispatch of domain workers.
+- `experiment/{journal,phone,gopro,onboard_logs}_task.rs`: one `ArtifactWork`
+  implementation per task. `experiment/finalization.rs` owns the generic
+  executor, progress/status persistence, acknowledgment, and whole-job
+  cancellation; nothing outside `experiment` depends on it directly.
+
+Before camera startup, LinkHub creates `finalization.json` in the run directory
+so interrupted captures remain discoverable after a service restart. The
+latest-job endpoint excludes the currently recording run. At safe stop, LinkHub
+freezes the expected phone set and dispatches journal publication and independent
+artifact workers against that run. States are `pending`,
+`running`, `complete`, `skipped`, `failed`, and `cancelled`; every task uses the
+same phase, byte-progress, error, retryability and cancellation contract. A
+phone has one task covering its recording streams; it completes only once all
+observed streams have `finished=true` after upload/remux. Missing final
+chunks expire after the existing grace period, preserving received bytes.
+An onboard inventory confirming no new logs is complete, not skipped.
+
+The UI opens one modal during motor stop, spin-down and safe-off, then follows
+these persisted outcomes. It stays open through late phone/log completion and
+shows mixed success, cancellation, the filesystem destination, and a link to
+the browsable saved-data directory until acknowledgment. Reload reconnects to
+the latest unacknowledged job. Repeated Stop requests join the saved run;
+artifact retries neither repeat vehicle disarm nor rewrite a completed journal.
+Journal write retries in the same process retain their original end cursor.
+If the initial save request is lost before reaching LinkHub, the UI retains
+save-retry eligibility even while the journal task is still pending. Retrying
+an active, stopping run rechecks motor stop under the same operation lock and
+completes journal publication without repeating the client's spin-down/disarm
+sequence. Reloading during shutdown instead requires an explicit physical Stop
+retry when safe-off has not been confirmed by that client.
+If an acknowledgment response is lost, a subsequent status response confirming
+`acknowledged=true` closes the modal without another acknowledgment request.
+After acknowledgment or a successful lookup confirming no pending job, idle
+polling failures are logged without reopening the modal. Initial discovery
+failures and status failures for a known unfinished job remain visible because
+artifact completion has not been confirmed.
+
+Cancel requests apply to the **whole** remaining finalization, not individual
+rows. Already saved files stay intact. Motor shutdown and vehicle safe-off
+cannot be cancelled; a journal write and owned-camera shutter stop also finish
+before cancellation takes effect on uploads/downloads. Cancellation of an
+onboard download propagates to the transfer registry. Failed/cancelled copies
+can be retried against their recorded sources. A restart explicitly marks
+interrupted tasks failed rather than claiming they continued; phone streams
+cannot resume after restart, and a lost active journal window remains in its
+original transport journal rather than being fabricated. Tasks skipped because
+the journal save failed are treated the same way if they still hold resources:
+phone tasks release them, while an owned camera becomes a retryable failure so
+its normal stop runs. New runs are refused
+while a prior task still holds shared phone/camera resources.
+Resource ownership is explicit task state, not inferred from task IDs or phase
+labels. Confirmed camera idle releases the recording resource after an optional
+original download finishes, even if that copy fails, so a new start never waits
+behind a long transfer; uncertain shutter cleanup remains blocking and cannot be
+dismissed.
+
+The host worker has a model-specific `Hero3Camera` adapter. Only `hero3` is
+supported; other model values are rejected rather than sent HERO3 commands.
+The browser never contacts the GoPro or receives its token. Recording readiness
+requires verified camera status, not phone-style chunk delivery. Camera control
+uses direct bounded HTTP on a trusted LAN; this legacy protocol is unencrypted.
+Enablement and credentials are local YAML settings; see the
+[operational configuration](../linkhub/README.md#local-yaml-configuration).
+
+Each owned capture records its baseline and source chapters in `gopro.json`.
+By default, stop finalization records source filenames only. When
+`gopro.download_originals` is enabled, original MP4s (not HLS previews) are
+transferred into sibling partial files, verified, then published without
+replacing completed clips. Retries reuse that source set and leave camera
+originals intact. Transfer verification is distinct from optional `ffprobe`
+media verification. Provisioning is explicit and preserves existing profiles
+unless replacement is explicitly approved. Camera/network credentials never
+belong in run metadata or diagnostics.
+
+Hardware acceptance remains opt-in: the end-to-end router-client capture,
+idle confirmation, original transfer, metadata verification and physical
+hotspot recovery require the actual HERO3. Mock tests do not establish camera
+firmware behavior or network reachability.
+
 #### Phone video
 
 Phone browsers expose the camera only to secure contexts, so
@@ -572,6 +678,11 @@ validation; filtering does not probe combinations or enumerate native modes.
 Settings can be applied while waiting, but are locked during recording.
 Each heartbeat also carries `capture` with the actual `width`, `height`,
 `frame_rate`, and a JPEG preview scaled to at most 480 pixels on either axis.
+While recording, it also carries the recorder's `mime_type` and
+`video_bits_per_second`. The camera dialog displays its codec (when reported)
+and encoder-target bits per second, not measured output bitrate. These values
+are unavailable before recording starts. No bitrate override is requested;
+the browser selects its default.
 Only the latest thumbnail is kept in memory (maximum 128 KiB); thumbnails
 are not journaled or saved with experiments. Camera status includes capture
 metadata but excludes image data. `GET /v1/camera/{device}/preview` returns
@@ -588,7 +699,10 @@ finishes and uploads any recording, releases the camera, and calls
 then stays disconnected, even after a reload, until **Reconnect** is
 tapped. When `active` appears, the page
 starts a `MediaRecorder`; when it ends or changes, the page finalizes the
-recording and waits for the next experiment. Recordings upload in 2 s chunks,
+recording and waits for the next experiment. It prefers MP4 when the browser
+supports it, allowing the browser to select its codec; otherwise it falls back
+to supported WebM recording. Hardware encoding depends on the device and browser.
+If neither format is supported, the phone reports the recording error. Recordings upload in 2 s chunks,
 in order, to `POST /v1/experiment/{id}/video/{stream}?seq=N[&final=true]`.
 Each recording uses the stream ID `<device>-<random>` and gets its own file,
 `video-<stream>.webm` or `.mp4`, which grows in the experiment directory as
@@ -597,17 +711,26 @@ acknowledged without being rewritten, so phones retry safely after a lost
 response. A gap returns 409 `video_out_of_order`. LinkHub accepts the final
 chunk for 120 s after stop, then returns 409 `experiment_closed`.
 
-The final chunk also finalizes the recording using **FFmpeg**, which must be
+The final chunk is acknowledged after its bytes are saved and `sync_data`
+succeeds, without waiting for remux. The phone's artifact worker finalizes
+completed uploads after experiment stop using **FFmpeg**, which must be
 installed on LinkHub's `PATH`. This is a lossless remux (`-c copy`): WebM and
 Matroska receive duration metadata and front-loaded Cues; MP4 receives a
-finalized, front-loaded `moov` index (`+faststart`). Completed files are
+finalized, front-loaded `moov` index (`+faststart`).
+MP4 remux preserves the source timeline, normalizes its start to zero, and
+reconstructs video packet durations from adjacent decode timestamps, retaining
+the final packet's duration. This
+avoids unsigned duration overflow at browser fragment boundaries without
+re-encoding or dropping packets.
+Completed files are
 seekable; files still being recorded are not guaranteed seekable. Finalization
 has a 120 s timeout and writes a sibling temporary file before replacing the
 original. `finished` becomes true only after successful replacement, and
-`bytes` then reports the finalized file size. Failure returns HTTP 500
-`video_finalize_failed` with the FFmpeg error, preserves the uploaded original,
-and leaves `finished` false. Retrying the final chunk retries finalization
-without appending its bytes again.
+`bytes` then reports the finalized file size. Failure is logged by LinkHub and
+reported in the phone's finalization task, preserves the uploaded original,
+and leaves `finished` false. The phone does not receive a mux error as an upload
+rejection. Repeated final chunks acknowledge the saved upload without appending
+bytes or restarting finalization.
 
 Video status advances only after each chunk is written and `sync_data`
 succeeds. The UI uses that status, rather than a phone's heartbeat claim, to
@@ -662,10 +785,12 @@ The protocol crate owns `codec`: concrete MAVLink frame encoding/decoding,
 typed-message JSON conversion, and explicit JSON adapters for dialect enums and
 bitmasks. Application structs use those adapters rather than directly invoking
 generated Serde implementations. The async frame reader accepts a boxed
-`AsyncRead + Unpin + Send` (including borrowed streams), so framing and full-message
-serialization code generation stays in the protocol crate and is cached across
-application-only builds. Generated message types remain available for constructing
-commands and matching responses.
+`AsyncRead + Unpin + Send` (including borrowed streams). Concrete synchronous
+framing and typed-message JSON conversion entry points keep the large
+generated-message parsing and serialization implementations behind the protocol
+crate boundary for reuse across application-only builds. Async polling/drop glue
+and message cloning can still be emitted in callers. Generated message types
+remain available for constructing commands and matching responses.
 
 LinkHub's `protocol` module (`linkhub/src/protocol/`) owns
 command/acknowledgement, parameter, message-request and

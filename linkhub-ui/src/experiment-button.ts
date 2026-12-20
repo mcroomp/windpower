@@ -1,4 +1,6 @@
 import { formatElapsed, type ExperimentController, type ExperimentStage } from "./experiment";
+import { ExperimentFinalizationDialog } from "./experiment-finalization-dialog";
+import { ExperimentStartupDialog } from "./experiment-startup-dialog";
 
 const REFRESH_MS = 2_000;
 
@@ -15,6 +17,9 @@ export class ExperimentButton {
   private readonly tick: ReturnType<typeof setInterval>;
   private readonly poll: ReturnType<typeof setInterval>;
   private readonly unsubscribe: () => void;
+  private readonly finalizationDialog: ExperimentFinalizationDialog;
+  private readonly startupDialog: ExperimentStartupDialog;
+  private finalizationError: string | null = null;
 
   constructor(
     private readonly button: HTMLButtonElement,
@@ -22,6 +27,8 @@ export class ExperimentButton {
     private readonly experiment: ExperimentController,
     private readonly write: (message: string, kind?: "info" | "error") => void,
   ) {
+    this.finalizationDialog = new ExperimentFinalizationDialog(experiment);
+    this.startupDialog = new ExperimentStartupDialog(experiment);
     const form = this.element<HTMLFormElement>("#experiment-form");
     const name = this.element<HTMLInputElement>("#experiment-name");
     const description = this.element<HTMLTextAreaElement>("#experiment-description");
@@ -42,13 +49,14 @@ export class ExperimentButton {
       event.preventDefault();
       confirm.disabled = true;
       error.hidden = true;
+      dialog.close();
+      this.startupDialog.begin();
       experiment.start(name.value, description.value).then(() => {
         name.value = "";
         description.value = "";
-        dialog.close();
+        this.startupDialog.started();
       }, (failure: unknown) => {
-        error.textContent = failure instanceof Error ? failure.message : String(failure);
-        error.hidden = false;
+        this.startupDialog.failed(failure);
       }).finally(() => {
         confirm.disabled = false;
       });
@@ -59,23 +67,36 @@ export class ExperimentButton {
     this.poll = setInterval(() => {
       void this.refresh();
       void this.experiment.refreshOnboardLogs();
+      void this.refreshFinalization();
     }, REFRESH_MS);
     this.render();
     void this.refresh();
+    void this.refreshFinalization();
   }
 
   dispose(): void {
     clearInterval(this.tick);
     clearInterval(this.poll);
     this.unsubscribe();
+    this.finalizationDialog.dispose();
+    this.startupDialog.dispose();
   }
 
   private async refresh(): Promise<void> {
     try {
       await this.experiment.refresh();
+      this.startupDialog.statusResult(null);
     } catch (error) {
+      this.startupDialog.statusResult(error);
       this.write(`Experiment status unavailable: ${error instanceof Error ? error.message : String(error)}`, "error");
     }
+  }
+
+  private async refreshFinalization(): Promise<void> {
+    await this.experiment.finalization.refresh();
+    const error = this.experiment.finalization.error;
+    if (error && error !== this.finalizationError) this.write(error, "error");
+    this.finalizationError = error;
   }
 
   private render(): void {
@@ -95,7 +116,7 @@ export class ExperimentButton {
     }
     if (this.button.textContent !== text) this.button.textContent = text;
     this.button.className = `experiment-button ${state}`;
-    this.button.disabled = state === "stopping";
+    this.button.disabled = state === "stopping" || (state === "start" && this.experiment.finalization.visible);
     this.button.title = active
       ? `${active.name}${active.description ? `\n${active.description}` : ""}\nStop: motor ramp-down, rotor spin-down, safe-off, save log`
       : "Arm and motor actions are disabled until an experiment is started";
