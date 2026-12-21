@@ -270,8 +270,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(ExperimentConfig {
                     directory: data_dir.join("experiments"),
                     gopro,
-                    camera: https_port.map(|https_port| CameraConfig {
+                    camera: Some(CameraConfig {
                         address: advertised_address,
+                        http_port: listener.local_addr()?.port(),
                         https_port,
                     }),
                     time_synchronizer: std::sync::Arc::new(

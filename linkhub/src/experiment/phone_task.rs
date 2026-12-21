@@ -1,16 +1,12 @@
 use super::camera::{VideoSessions, finalize_video, video_owner};
 use super::finalization::{ArtifactState, ArtifactTask, ArtifactWork, TaskContext};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 pub(super) struct PhoneTask {
     pub(super) videos: Arc<tokio::sync::Mutex<VideoSessions>>,
     pub(super) id: Uuid,
     pub(super) stream: String,
     pub(super) label: String,
-    pub(super) deadline: Instant,
 }
 
 #[async_trait::async_trait]
@@ -91,9 +87,17 @@ impl ArtifactWork for PhoneTask {
             context
                 .progress("Waiting for final upload and remux", bytes, None, true)
                 .await?;
-            if Instant::now() >= self.deadline {
-                return Err("Phone did not finish within 120 seconds. Uploaded bytes are preserved; reconnect the phone before ending future runs.".into());
+            let mut sessions = self.videos.lock().await;
+            let session = sessions
+                .previous
+                .as_mut()
+                .filter(|session| session.experiment_id == self.id)
+                .ok_or("Phone recording session is no longer available.")?;
+            if session.upload_idle() {
+                session.closed_streams.insert(self.stream.clone());
+                return Err("No new video fragments were uploaded for 120 seconds. Uploaded bytes are preserved; export the local original if the upload cannot finish.".into());
             }
+            drop(sessions);
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }

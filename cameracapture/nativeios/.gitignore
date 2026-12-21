@@ -1,0 +1,5 @@
+.build/
+build/
+*.xcuserstate
+xcuserdata/
+!App/Assets.xcassets/AppIcon.appiconset/AppIcon.png

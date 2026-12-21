@@ -5,14 +5,19 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{Error, ErrorKind, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::{
+    fs,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    time::Instant,
+};
 use uuid::Uuid;
 const MAX_STREAM_ID_CHARS: usize = 32;
-pub const VIDEO_GRACE: Duration = Duration::from_secs(120);
+pub const VIDEO_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const CAMERA_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CAMERA_LABEL_CHARS: usize = 40;
 const VIDEO_FINALIZE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -58,10 +63,23 @@ pub(super) struct VideoState {
 pub(super) struct VideoSession {
     pub(super) experiment_id: Uuid,
     pub(super) directory: PathBuf,
-    pub(super) stopped_at: Option<Instant>,
+    pub(super) last_chunk_at: Option<Instant>,
     pub(super) streams: BTreeMap<String, Arc<tokio::sync::Mutex<VideoState>>>,
     pub(super) owners: BTreeSet<String>,
     pub(super) closed_streams: BTreeSet<String>,
+}
+
+impl VideoSession {
+    fn upload_closed(&self, stream: &str) -> bool {
+        self.closed_streams.contains(stream)
+            || video_owner(stream, &self.owners)
+                .is_some_and(|owner| self.closed_streams.contains(owner))
+    }
+
+    pub(super) fn upload_idle(&self) -> bool {
+        self.last_chunk_at
+            .is_some_and(|last| last.elapsed() >= VIDEO_UPLOAD_IDLE_TIMEOUT)
+    }
 }
 
 #[derive(Default)]
@@ -79,12 +97,9 @@ impl VideoSessions {
         {
             return self.current.as_mut();
         }
-        self.previous.as_mut().filter(|session| {
-            session.experiment_id == experiment_id
-                && session
-                    .stopped_at
-                    .is_some_and(|stopped| stopped.elapsed() < VIDEO_GRACE)
-        })
+        self.previous
+            .as_mut()
+            .filter(|session| session.experiment_id == experiment_id)
     }
 }
 
@@ -171,7 +186,7 @@ impl PhoneCameras {
         self.videos.lock().await.current = Some(VideoSession {
             experiment_id: id,
             directory,
-            stopped_at: None,
+            last_chunk_at: None,
             streams: BTreeMap::new(),
             owners: BTreeSet::new(),
             closed_streams: BTreeSet::new(),
@@ -186,7 +201,7 @@ impl PhoneCameras {
         let owners = self.expected().into_keys().collect();
         let mut sessions = self.videos.lock().await;
         if let Some(mut session) = sessions.current.take() {
-            session.stopped_at = Some(Instant::now());
+            session.last_chunk_at = Some(Instant::now());
             session.owners = owners;
             sessions.previous = Some(session);
         }
@@ -324,10 +339,7 @@ impl PhoneCameras {
         let session = sessions
             .session(experiment_id)
             .ok_or(ExperimentError::VideoClosed(experiment_id))?;
-        if session.closed_streams.contains(stream)
-            || video_owner(stream, &session.owners)
-                .is_some_and(|owner| session.closed_streams.contains(owner))
-        {
+        if session.upload_closed(stream) || session.upload_idle() {
             return Err(ExperimentError::VideoClosed(experiment_id));
         }
         if !session.streams.contains_key(stream) {
@@ -412,6 +424,16 @@ impl PhoneCameras {
         if last {
             state.final_sequence = Some(sequence);
         }
+        let mut sessions = self.videos.lock().await;
+        let session = sessions
+            .session(experiment_id)
+            .ok_or(ExperimentError::VideoClosed(experiment_id))?;
+        if session.upload_closed(stream) {
+            return Err(ExperimentError::VideoClosed(experiment_id));
+        }
+        if session.last_chunk_at.is_some() {
+            session.last_chunk_at = Some(Instant::now());
+        }
         Ok(state.info.clone())
     }
 }
@@ -470,6 +492,20 @@ pub(super) async fn finalize_video(path: &Path) -> Result<u64, ExperimentError> 
             .map_err(|error| failure(error.to_string()))?
             .len();
         drop(file);
+        if extension == "mp4"
+            && mp4_has_clock_metadata(path)
+                .await
+                .map_err(|error| failure(format!("inspect MP4 clock metadata: {error}")))?
+        {
+            // Remux can discard prft/UUID boxes or change their track/timebase.
+            let source = path.with_extension("source.mp4");
+            fs::hard_link(path, &source).await.map_err(|error| {
+                failure(format!(
+                    "preserve timestamped original {}: {error}",
+                    source.display()
+                ))
+            })?;
+        }
         fs::rename(&indexed, path)
             .await
             .map_err(|error| failure(error.to_string()))?;
@@ -483,6 +519,40 @@ pub(super) async fn finalize_video(path: &Path) -> Result<u64, ExperimentError> 
         tracing::warn!(path = %indexed.display(), %error, "could not remove incomplete indexed video");
     }
     result
+}
+
+async fn mp4_has_clock_metadata(path: &Path) -> std::io::Result<bool> {
+    let mut file = fs::File::open(path).await?;
+    let length = file.metadata().await?.len();
+    let mut offset = 0;
+    while offset < length {
+        if length - offset < 8 {
+            return Err(Error::new(ErrorKind::InvalidData, "truncated MP4 header"));
+        }
+        let mut header = [0; 8];
+        file.read_exact(&mut header).await?;
+        let size = u32::from_be_bytes(header[..4].try_into().expect("four-byte size"));
+        let (size, header_size) = match size {
+            0 => (length - offset, 8),
+            1 if length - offset >= 16 => (file.read_u64().await?, 16),
+            1 => {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "truncated MP4 extended size",
+                ));
+            }
+            size => (u64::from(size), 8),
+        };
+        if size < header_size || size > length - offset {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid MP4 box size"));
+        }
+        if &header[4..] == b"prft" {
+            return Ok(true);
+        }
+        offset += size;
+        file.seek(SeekFrom::Start(offset)).await?;
+    }
+    Ok(false)
 }
 
 pub(super) fn video_extension(content_type: &str) -> Option<&'static str> {

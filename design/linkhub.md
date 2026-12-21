@@ -633,6 +633,12 @@ firmware behavior or network reachability.
 
 #### Phone video
 
+The [native iPhone client](../cameracapture/nativeios/README.md) uses the same
+registration, preview, experiment, and ordered-upload boundaries described below.
+Its local recording, HTTP LAN connection policy, foreground keep-awake behavior,
+and installation instructions are owned by that module README; the browser page
+remains available.
+
 Phone browsers expose the camera only to secure contexts, so
 `serve --https-port PORT` also serves the full router over HTTPS. The
 self-signed certificate lives in `<data-dir>/tls/` and is regenerated only
@@ -652,9 +658,18 @@ silently switching back to a hostname.
 `GET /v1/camera` returns the phone URL
 `https://<advertised-host>:<https-port>/camera`, a QR code SVG (`qr_svg`), the
 connected phones (`phones`), and, while an experiment runs, its
-`experiment_id` and the recordings received so far (`videos`). When
-`--listen` is loopback or HTTPS is off, it returns `url: null` with a
-`reason`. In hostname mode, the client network must resolve the computer's
+`experiment_id` and the recordings received so far (`videos`).
+The QR payload is the HTTPS camera URL with an encoded `native_http` query
+parameter containing `http://<advertised-host>:<http-port>/camera`. Browsers
+continue using HTTPS; the native scanner extracts the separately advertised
+HTTP listener address. The HTTP port is obtained from the bound listener, not
+derived from the HTTPS port.
+
+When HTTPS is off, `url` is `null` but the QR contains a direct HTTP camera URL
+for the native app, with a `reason` explaining that browser capture needs HTTPS.
+When `--listen` is loopback, neither a LAN URL nor QR is available. Native HTTP
+capture does not require a certificate and is intended only for trusted local
+Wi-Fi; see the native module's connection policy. In hostname mode, the client network must resolve the computer's
 `.local` name (normally through mDNS); the certificate does not advertise a
 hostname or configure DNS.
 Switching between hostname and IP mode, or restarting IP mode after the selected
@@ -710,8 +725,15 @@ chunks arrive. LinkHub attributes a stream to the connected device ID it
 extends with a hexadecimal suffix of any length, so a phone still running an
 older cached camera page remains one phone task rather than a separate stream. Chunks must arrive in sequence from 0. A repeated chunk is
 acknowledged without being rewritten, so phones retry safely after a lost
-response. A gap returns 409 `video_out_of_order`. LinkHub accepts the final
-chunk for 120 s after stop, then returns 409 `experiment_closed`.
+response. A gap returns 409 `video_out_of_order`. After stop, LinkHub keeps
+accepting fragments while uploads make progress: each newly accepted,
+in-sequence fragment resets the experiment's 120-second upload inactivity
+timeout. The timer starts at stop; duplicate retries, rejected requests and
+camera heartbeats do not reset it. There is no fixed total upload duration.
+After 120 seconds without a new fragment, uploads return 409
+`experiment_closed` and unfinished phone tasks report the timeout. Cancellation
+still closes the affected uploads immediately. FFmpeg's separate timeout below
+is unchanged.
 
 The final chunk is acknowledged after its bytes are saved and `sync_data`
 succeeds, without waiting for remux. The phone's artifact worker finalizes
@@ -733,6 +755,24 @@ reported in the phone's finalization task, preserves the uploaded original,
 and leaves `finished` false. The phone does not receive a mux error as an upload
 rejection. Repeated final chunks acknowledge the saved upload without appending
 bytes or restarting finalization.
+
+For MP4 uploads containing top-level `prft` producer-reference-time boxes,
+LinkHub retains the exact uploaded bytes as `video-<stream>.source.mp4` before
+replacing the normal filename with its indexed playback copy. This preserves
+embedded UTC anchors, companion metadata and their original track/timebase;
+FFmpeg remux is not assumed to preserve those boxes or identifiers. Use the
+`.source.mp4` for timestamp analysis, not the normalized playback copy. Both
+files occupy disk space. Preservation uses a same-directory hard link before
+replacement and fails explicitly if the filesystem cannot create it; LinkHub
+never reports successful finalization while silently discarding the timed
+original. Native audio/NTP behavior and the companion metadata schema are
+described in the [native client](../cameracapture/nativeios/README.md#ntp-and-per-frame-utc).
+
+Per-recording streams belonging to a registered phone use `<device>-<hex-suffix>`.
+Ownership accepts a nonempty hexadecimal suffix, not a fixed number of digits:
+browser and native clients can use different suffix lengths. The phone's
+finalization task must own those recordings rather than creating a second,
+unrelated phone task and waiting for an upload under the bare device ID.
 
 Video status advances only after each chunk is written and `sync_data`
 succeeds. The UI uses that status, rather than a phone's heartbeat claim, to

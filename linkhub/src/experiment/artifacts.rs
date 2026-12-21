@@ -1,6 +1,6 @@
 //! Composes independent artifact workers without owning experiment or safety state.
 use super::{
-    ActiveExperiment, ExperimentError, ExperimentVehicle, VIDEO_GRACE,
+    ActiveExperiment, ExperimentError, ExperimentVehicle,
     camera::PhoneCameras,
     finalization::{
         ArtifactState, ArtifactTask, ArtifactWork, ExperimentFinalization, FinalizationStore,
@@ -13,7 +13,6 @@ use crate::journal::JournalHandle;
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::AtomicU64},
-    time::Instant,
 };
 use uuid::Uuid;
 
@@ -77,7 +76,6 @@ impl ExperimentArtifacts {
                 id: experiment.id,
                 stream,
                 label,
-                deadline: Instant::now() + VIDEO_GRACE,
             }));
         }
         if let Some(worker) = self
