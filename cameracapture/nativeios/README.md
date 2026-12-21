@@ -186,6 +186,42 @@ FFmpeg for its lossless finalization. Existing desktop recording-verification
 gates are unchanged and depend on fresh video persisted on the **server**, not
 merely a heartbeat or local master.
 
+## Upload profiling in the LinkHub journal
+
+The app collects `URLSessionTaskMetrics` in memory for each video-upload attempt,
+including failed attempts and duplicate retries. It sends diagnostics only after
+the recording's final fragment has been acknowledged. No profiling requests are
+sent between that recording's video fragments.
+
+After upload, the app reads LinkHub's current run ID from `GET /v1/status` and
+posts batches of up to 100 events to `POST /v1/diagnostics/events`:
+
+- source: `cameracapture.ios`;
+- event: `camera.upload.chunk`, category: `camera.upload`;
+- correlation ID: experiment UUID;
+- fields: stream, chunk sequence, body bytes, final marker, total elapsed seconds,
+  HTTP status or error, and per-transaction DNS, connection, TLS, request-send,
+  acknowledgement-wait, and response-read durations;
+- transaction details also include actual request-body bytes sent, connection
+  reuse, network protocol, and whether the connection was cellular.
+
+Missing platform timing values are omitted, not reported as zero. Effective
+request throughput in megabits per second is `8 * bytes / elapsed_seconds / 1e6`;
+this includes request overhead and acknowledgement wait, not just radio time.
+Acknowledgement wait includes server processing and network latency: it does not
+isolate LinkHub's disk-flush time.
+
+Stable instance/sequence IDs allow LinkHub to deduplicate a retried diagnostic
+batch. Profiling is best-effort: samples are not persisted across app termination
+or reconnection, and failed diagnostic delivery is shown explicitly without
+preventing video-buffer cleanup or retransmitting the video. A recording that
+never reaches its final acknowledgement does not send its profiling batch.
+
+These are late-arriving records in the live LinkHub journal. They are **not**
+automatically included in an already-saved experiment export whose window ended
+at experiment stop. Filter journal diagnostics by source and correlate by the
+experiment UUID/stream. No video or audio payload is included in diagnostic events.
+
 ## NTP and per-frame UTC
 
 On Connect, the app queries `0.pool.ntp.org`, `1.pool.ntp.org`, and

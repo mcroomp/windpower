@@ -339,6 +339,12 @@ final class CameraModel: ObservableObject {
                 do {
                     try await client.upload(recording: item, chunk: chunk)
                     try item.acknowledge(chunk.sequence)
+                    if chunk.final {
+                        do { try await client.sendUploadDiagnostics(recording: item) }
+                        catch {
+                            self.error = "Video uploaded, but upload diagnostics could not be journaled: \(error.localizedDescription)"
+                        }
+                    }
                 } catch CameraError.server(let code, let detail) where (400..<500).contains(code) && code != 408 && code != 429 {
                     self.blockedUploads.insert(item.id)
                     self.error = "Upload rejected (HTTP \(code)): \(detail). Temporary video buffer retained; reconnect to retry."

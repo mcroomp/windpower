@@ -27,10 +27,37 @@ private struct CameraStatus: Decodable {
     let videos: [Video]
 }
 
+private struct UploadJournalBatch: Decodable {
+    struct Record: Decodable {
+        struct Event: Decodable {
+            struct Fields: Decodable {
+                struct Transaction: Decodable {
+                    let send_seconds: Double?
+                    let acknowledgement_wait_seconds: Double?
+                    let request_body_bytes_sent: Int64
+                }
+                let stream: String
+                let sequence: Int
+                let bytes: Int
+                let elapsed_seconds: Double
+                let status_code: Int?
+                let error: String?
+                let transactions: [Transaction]
+            }
+            let source_sequence: Int
+            let correlation_id: UUID
+            let fields: Fields
+        }
+        let data: Event
+    }
+    let records: [Record]
+}
+
 private func serviceRequest(
-    _ base: URL, _ path: String, method: String = "GET", body: [String: String]? = nil
+    _ base: URL, _ path: String, method: String = "GET", body: [String: String]? = nil,
+    query: [URLQueryItem] = []
 ) async throws -> Data {
-    var request = URLRequest(url: base.appendingPathComponent(path))
+    var request = URLRequest(url: base.appendingPathComponent(path).appending(queryItems: query))
     request.httpMethod = method
     request.timeoutInterval = 30
     if let body {
@@ -117,6 +144,21 @@ func nativeCameraUploadsToRustEndToEnd(frameRate: Int) async throws {
         try await client.upload(recording: saved, chunk: first)
         try saved.acknowledge(first.sequence)
         try await client.upload(recording: saved, chunk: first)
+        let invalid = UploadChunk(sequence: saved.chunks.count + 1, offset: 0, length: 0, final: false)
+        await #expect(throws: CameraError.self) {
+            try await client.upload(recording: saved, chunk: invalid)
+        }
+        await #expect(throws: CameraError.self) {
+            try await client.sendUploadDiagnostics(recording: saved)
+        }
+        let journalQuery = [
+            URLQueryItem(name: "source", value: "cameracapture.ios"),
+            URLQueryItem(name: "limit", value: "10000"),
+        ]
+        let beforeDiagnostics = try decoder.decode(UploadJournalBatch.self, from: await serviceRequest(
+            base, "v1/diagnostics/events", query: journalQuery
+        ))
+        #expect(!beforeDiagnostics.records.contains { $0.data.fields.stream == saved.id })
 
         let resumed = try #require(RecordingSpool.recordings(in: root).first)
         try #require(resumed.acknowledged == 1)
@@ -142,6 +184,26 @@ func nativeCameraUploadsToRustEndToEnd(frameRate: Int) async throws {
         try await client.upload(recording: resumed, chunk: final)
         try resumed.acknowledge(final.sequence)
         try await client.upload(recording: resumed, chunk: final)
+        try await client.sendUploadDiagnostics(recording: resumed)
+        try await client.sendUploadDiagnostics(recording: resumed)
+        let journal = try decoder.decode(UploadJournalBatch.self, from: await serviceRequest(
+            base, "v1/diagnostics/events", query: journalQuery
+        ))
+        let uploads = journal.records.map(\.data).filter { $0.fields.stream == saved.id }
+        #expect(uploads.count == saved.chunks.count + 3)
+        #expect(Set(uploads.map(\.source_sequence)).count == uploads.count)
+        #expect(uploads.allSatisfy { $0.correlation_id == experiment.id && $0.fields.elapsed_seconds > 0 })
+        let failure = try #require(uploads.first { $0.fields.sequence == invalid.sequence })
+        #expect(failure.fields.status_code == 409)
+        #expect(failure.fields.error != nil)
+        let media = uploads.filter { $0.fields.bytes > 0 }
+        #expect(!media.isEmpty)
+        for upload in media {
+            let timing = try #require(upload.fields.transactions.last)
+            #expect(try #require(timing.send_seconds) >= 0)
+            #expect(try #require(timing.acknowledgement_wait_seconds) >= 0)
+            #expect(timing.request_body_bytes_sent > 0)
+        }
 
         var status = try decoder.decode(FinalizationResponse.self, from: await serviceRequest(
             base, "v1/experiment/\(id)/finalization"
