@@ -164,6 +164,8 @@ func nativeCameraUploadsToRustEndToEnd(frameRate: Int) async throws {
         try await assertPlayback(playbackURL, frameRate: frameRate)
         let listing = String(decoding: try await serviceRequest(base, files), as: UTF8.self)
         #expect(listing.contains("video-\(saved.id).source.mp4"))
+        #expect(try RecordingSpool.uploadQueue(in: root).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: saved.directory.path))
         print("E2E passed: \(frameRate) frames per second, \(codec.rawValue), AAC, NTP \(clock.server); experiment \(id), stream \(saved.id).")
         try await client.disconnect(deviceID: device)
     } catch {

@@ -147,3 +147,34 @@ func frameDurationPreservesExactHighFrameRateLimit(rate: Int32) throws {
     let reconstructed = try saved.chunks.reduce(into: Data()) { $0.append(try saved.data(for: $1)) }
     #expect(reconstructed == data)
 }
+
+@Test func uploadQueueDeletesOnlyFinalAcknowledgedRecordings() throws {
+    let root = recordingTestRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let info = RecordingInfo(
+        deviceID: "buffer", experiment: Experiment(id: UUID(), name: "Temporary"),
+        server: try CameraServer.baseURL("http://rotor.local:9080")
+    )
+    let spool = try RecordingSpool(root: root, info: info)
+    try spool.append(Data("media".utf8))
+    var saved = try #require(RecordingSpool.uploadQueue(in: root).first)
+    try saved.acknowledge(0)
+    // A fully drained active recording can still append more fragments.
+    #expect(try RecordingSpool.uploadQueue(in: root).map(\.id) == [info.id])
+    try spool.append(Data(), final: true)
+    try Data("clock metadata".utf8).write(to: spool.directory.appendingPathComponent("timing.json"))
+    saved = try #require(RecordingSpool.uploadQueue(in: root).first)
+    #expect(saved.pending.map(\.sequence) == [1])
+    #expect(FileManager.default.fileExists(atPath: saved.movieURL.path))
+    try saved.acknowledge(1)
+
+    let interrupted = try RecordingSpool(root: root, info: RecordingInfo(
+        deviceID: "buffer", experiment: Experiment(id: UUID(), name: "Interrupted"),
+        server: info.server
+    ))
+    try interrupted.append(Data("pending".utf8))
+    // Reopening the queue also cleans up a final acknowledgement persisted before a restart.
+    #expect(try RecordingSpool.uploadQueue(in: root).map(\.id) == [interrupted.info.id])
+    #expect(!FileManager.default.fileExists(atPath: saved.directory.path))
+    #expect(FileManager.default.fileExists(atPath: interrupted.directory.appendingPathComponent("video.mp4").path))
+}

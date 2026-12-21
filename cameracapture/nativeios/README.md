@@ -149,19 +149,28 @@ Disconnected uploads only continue while the app remains foregrounded.
   arbitrary frame-rate entry, and smooth live streaming are not included
   in this initial implementation. Preview uses the existing thumbnail protocol.
   There is no claim of parity with every mode in Apple's Camera app.
-- Originals and upload indices live under Documents/Recordings. Native
+- The main screen is camera-first: live preview, recording/connection state,
+  delivered frame rate, microphone state, upload backlog, and one connection
+  button. The settings button opens pairing, camera controls, clock diagnostics,
+  and drop counters. Recording still starts/stops only through LinkHub experiments.
+- Temporary video buffers and upload indices live under Documents/Recordings,
+  excluded from device backups and not exposed through Files sharing. Native
   initialization/media fragments are concatenated into one local MP4 and uploaded
   in order, split into at most 8 MiB requests (below LinkHub's 64 MiB request
   limit). Every fragment is synchronized to disk before becoming uploadable.
   Upload acknowledgements are persisted separately; reconnecting resumes pending
   chunks for the same server without duplicating acknowledged bytes.
-- Failed uploads never delete originals. HTTP client errors other than timeout
+- After LinkHub acknowledges every fragment including the final marker, the app
+  automatically removes that recording's entire buffer, index, and timing JSON.
+  Startup also cleans up recordings whose final acknowledgement was already saved.
+  Existing fully uploaded recordings are removed under the same policy.
+- Failed or incomplete uploads keep their temporary buffers. HTTP client errors other than timeout
   or rate limiting block that recording's uploads until reconnect; network and
   server failures retry with a visible error. A partial recording after process
   termination is retained but not falsely marked finalized.
-- Finalized originals can be shared from the app. All recordings, including
-  interrupted ones, are accessible in Files > On My iPhone > LinkHub Capture.
-  Delete unneeded recording folders there only when not recording/uploading.
+- There is no local recording library or export UI. Retrieve recordings from
+  LinkHub. Interrupted or rejected uploads can still occupy phone storage until
+  they successfully finish; they are not silently discarded.
 
 The authoritative registration, experiment, upload, finalization, and recording
 verification contract is [LinkHub phone video](../../design/linkhub.md#phone-video).
@@ -169,7 +178,9 @@ After experiment stop, each newly accepted fragment resets LinkHub's
 120-second upload inactivity timeout, so a slow but progressing upload can
 finish without a fixed overall deadline. Retries of already received fragments
 and camera heartbeats do not extend it. A gap of 120 seconds without a new
-fragment can still close the upload; export the retained original if needed.
+fragment can still close the upload. A rejected upload leaves its temporary
+buffer on the phone and reports an error; reconnecting retries it, but cannot
+reopen an expired server upload session.
 LinkHub still needs
 FFmpeg for its lossless finalization. Existing desktop recording-verification
 gates are unchanged and depend on fresh video persisted on the **server**, not
@@ -197,8 +208,9 @@ one wall-clock offset for the whole recording.
 Each finalized original MP4 contains standard ISO BMFF version-1 `prft` boxes:
 video track ID, NTP64 UTC, and the corresponding track media timestamp. A
 companion `uuid` box (`e64b8701-23a9-4b6a-9b82-9a4f18ce4d31`) holds JSON provenance
-and quality estimates. The same JSON is saved as `timing.json` beside the local
-MP4 and can be shared separately. Clock boxes are appended after media, without
+and quality estimates. The same JSON is buffered as `timing.json` beside the
+MP4 until upload completes. Use the server's timestamped source MP4 for permanent
+timing metadata. Clock boxes are appended after media, without
 moving fragment offsets. The media timebase is read from the actual MP4, not
 assumed from frame rate; raw track media time is not necessarily a player's
 zero-based playback time. In particular, AVFoundation normalizes fragmented
@@ -248,13 +260,14 @@ Before relying on this app for experiments:
 4. Start/stop real LinkHub experiments; require fresh server-persisted recording
    verification and successful FFmpeg finalization. Confirm MP4 playback/seeking
    and experiment changes produce separate recordings.
-   Verify the server's timestamped source matches the exported local original,
-   contains clock metadata, and maps frames to UTC against an independent timed
+   Verify the server's timestamped source contains clock metadata and maps frames
+   to UTC against an independent timed
    visual/audio reference. Test NTP denial and refresh failures, including the
    stale-clock gate for new recordings.
 5. Test brief Wi-Fi loss, reconnect, server rejection, manual lock/backgrounding,
-   low storage, and sustained high-rate capture/thermal warnings. Preserve and
-   export a local master if an upload exceeds the server's inactivity timeout.
+   low storage, and sustained high-rate capture/thermal warnings. Verify buffers
+   survive retries but disappear after the final acknowledgement, including after
+   an app restart. Confirm uploaded recordings remain downloadable from LinkHub.
 
 ## App Store and TestFlight
 
@@ -265,11 +278,10 @@ This is a development application, not an App Store-ready submission.
    an organization account; organization enrollment may require a D-U-N-S number.
 2. Register the final bundle identifier and create an App Store Connect app.
    Select the paid team in Xcode and configure distribution signing.
-3. Finish release presentation: app icon asset catalog, screenshots, description,
+3. Finish release presentation: review the supplied app icon, screenshots, description,
    support URL, public privacy-policy URL, category, age rating, and review notes.
-   No production app icon is supplied in this development project.
-4. Review App Store privacy answers against actual behavior: audio/video is retained
-   locally and transmitted to a user-selected server along with a phone label,
+4. Review App Store privacy answers against actual behavior: audio/video is temporarily
+   buffered locally until upload succeeds and transmitted to a user-selected server along with a phone label,
    random camera identifier, and experiment IDs. Do not automatically claim
    "Data Not Collected" because the destination is on a LAN. There is no analytics
    or advertising SDK. `PrivacyInfo.xcprivacy` declares the app's required-reason

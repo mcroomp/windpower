@@ -24,12 +24,12 @@ final class CameraModel: ObservableObject {
     @Published private(set) var droppedFrames = 0
     @Published private(set) var droppedAudioBuffers = 0
     @Published private(set) var pendingChunks = 0
-    @Published private(set) var saved: [SavedRecording] = []
     @Published private(set) var thermalWarning: String?
     @Published private(set) var clockStatus = "NTP: not synchronized"
     let lenses = CaptureEngine.lenses
     private let deviceID: String
     private let root: URL
+    private var buffered: [SavedRecording] = []
     private var client: LinkHubClient?
     private var heartbeatTask: Task<Void, Never>?
     private var clockTask: Task<Void, Never>?
@@ -52,7 +52,11 @@ final class CameraModel: ObservableObject {
         root = URL.documentsDirectory.appendingPathComponent("Recordings", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            refreshSaved()
+            var bufferRoot = root
+            var resources = URLResourceValues()
+            resources.isExcludedFromBackup = true
+            try bufferRoot.setResourceValues(resources)
+            refreshUploads()
         } catch { self.error = error.localizedDescription }
         thermalObserver = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
@@ -215,7 +219,7 @@ final class CameraModel: ObservableObject {
             do { try await client.disconnect(deviceID: deviceID) }
             catch { self.error = "Camera stopped locally, but unregistering failed: \(error.localizedDescription)" }
         }
-        status = "Disconnected. Local recordings are retained; queued uploads continue while this app stays foregrounded."
+        status = "Disconnected. Buffered uploads continue while this app stays foregrounded, then are deleted from this iPhone."
     }
 
     func sceneChanged(_ phase: ScenePhase) {
@@ -268,7 +272,7 @@ final class CameraModel: ObservableObject {
                 }
                 recording = active
                 recordingID = info.id
-                status = "Recording \(active.name) locally and uploading to LinkHub."
+                status = "Recording \(active.name) and uploading to LinkHub with temporary buffering."
             } else if recording == nil, !finishing {
                 status = "Ready; waiting for an experiment. Automatic screen locking is disabled."
             }
@@ -280,7 +284,7 @@ final class CameraModel: ObservableObject {
     private func handle(_ event: CaptureEvent) {
         switch event {
         case .segmentSaved:
-            refreshSaved()
+            refreshUploads()
             kickUploads()
         case .recordingFinished(let id, let failure):
             guard recordingID == id else { return }
@@ -291,7 +295,7 @@ final class CameraModel: ObservableObject {
             recording = nil
             recordingID = nil
             finishing = false
-            refreshSaved()
+            refreshUploads()
         case .statistics(let rate, let dropped):
             measuredRate = rate
             droppedFrames = dropped
@@ -310,11 +314,16 @@ final class CameraModel: ObservableObject {
         }
     }
 
-    private func refreshSaved() {
+    @discardableResult
+    private func refreshUploads() -> Bool {
         do {
-            saved = try RecordingSpool.recordings(in: root)
-            pendingChunks = saved.reduce(0) { $0 + $1.pending.count }
-        } catch { self.error = error.localizedDescription }
+            buffered = try RecordingSpool.uploadQueue(in: root)
+            pendingChunks = buffered.reduce(0) { $0 + $1.pending.count }
+            return true
+        } catch {
+            self.error = "Upload buffer cleanup/read failed: \(error.localizedDescription)"
+            return false
+        }
     }
 
     private func kickUploads() {
@@ -323,17 +332,16 @@ final class CameraModel: ObservableObject {
             guard let self else { return }
             defer { self.uploadTask = nil }
             while !Task.isCancelled {
-                self.refreshSaved()
-                guard let item = self.saved.reversed().first(where: {
+                guard self.refreshUploads() else { return }
+                guard let item = self.buffered.reversed().first(where: {
                     $0.info.server == client.baseURL && !$0.pending.isEmpty && !self.blockedUploads.contains($0.id)
                 }), let chunk = item.pending.first else { return }
                 do {
                     try await client.upload(recording: item, chunk: chunk)
                     try item.acknowledge(chunk.sequence)
-                    self.refreshSaved()
                 } catch CameraError.server(let code, let detail) where (400..<500).contains(code) && code != 408 && code != 429 {
                     self.blockedUploads.insert(item.id)
-                    self.error = "Upload rejected (HTTP \(code)): \(detail). Local video is retained for export."
+                    self.error = "Upload rejected (HTTP \(code)): \(detail). Temporary video buffer retained; reconnect to retry."
                 } catch {
                     let retryable: Bool
                     switch error {
@@ -346,12 +354,12 @@ final class CameraModel: ObservableObject {
                         retryable = false
                     }
                     if retryable {
-                        self.error = "Upload failed; retrying. Local video is retained: \(error.localizedDescription)"
+                        self.error = "Upload failed; retrying from the temporary video buffer: \(error.localizedDescription)"
                         do { try await Task.sleep(for: .seconds(2)) }
                         catch { return }
                     } else {
                         self.blockedUploads.insert(item.id)
-                        self.error = "Recording storage/upload failed: \(error.localizedDescription). Local video is retained for export."
+                        self.error = "Recording storage/upload failed: \(error.localizedDescription). Temporary video buffer retained."
                     }
                 }
             }

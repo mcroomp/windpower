@@ -109,6 +109,14 @@ public final class RecordingSpool {
         )
     }
 
+    public static func uploadQueue(in root: URL) throws -> [SavedRecording] {
+        try recordings(in: root).filter { recording in
+            guard recording.completed, recording.pending.isEmpty else { return true }
+            try FileManager.default.removeItem(at: recording.directory)
+            return false
+        }
+    }
+
     public static func recordings(in root: URL) throws -> [SavedRecording] {
         guard FileManager.default.fileExists(atPath: root.path) else { return [] }
         return try FileManager.default.contentsOfDirectory(
