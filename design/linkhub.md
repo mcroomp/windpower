@@ -704,9 +704,11 @@ supports it, allowing the browser to select its codec; otherwise it falls back
 to supported WebM recording. Hardware encoding depends on the device and browser.
 If neither format is supported, the phone reports the recording error. Recordings upload in 2 s chunks,
 in order, to `POST /v1/experiment/{id}/video/{stream}?seq=N[&final=true]`.
-Each recording uses the stream ID `<device>-<random>` and gets its own file,
+Each recording uses the stream ID `<device>-<random hex>` and gets its own file,
 `video-<stream>.webm` or `.mp4`, which grows in the experiment directory as
-chunks arrive. Chunks must arrive in sequence from 0. A repeated chunk is
+chunks arrive. LinkHub attributes a stream to the connected device ID it
+extends with a hexadecimal suffix of any length, so a phone still running an
+older cached camera page remains one phone task rather than a separate stream. Chunks must arrive in sequence from 0. A repeated chunk is
 acknowledged without being rewritten, so phones retry safely after a lost
 response. A gap returns 409 `video_out_of_order`. LinkHub accepts the final
 chunk for 120 s after stop, then returns 409 `experiment_closed`.

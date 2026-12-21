@@ -36,7 +36,14 @@ fn recording_stream_ownership_distinguishes_devices_and_generated_suffixes() {
         Some("phone-abcd")
     );
     assert_eq!(camera::video_owner("phone-xyz1", &owners), None);
+    assert_eq!(camera::video_owner("phone-", &owners), None);
     assert_eq!(camera::video_owner("other-1234", &owners), Some("other"));
+    // Older camera pages used eight-digit recording suffixes.
+    assert_eq!(
+        camera::video_owner("other-4ae2af94", &owners),
+        Some("other")
+    );
+    assert_eq!(camera::video_owner("phone-abcd12", &owners), Some("phone"));
 }
 
 #[tokio::test]

@@ -113,10 +113,15 @@ pub(super) fn video_owner<'a>(stream: &str, owners: &'a BTreeSet<String>) -> Opt
     if let Some(owner) = owners.get(stream) {
         return Some(owner);
     }
-    owners.iter().find_map(|owner| {
-        let suffix = stream.strip_prefix(owner.as_str())?.strip_prefix('-')?;
-        (suffix.len() == 4 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .then_some(owner.as_str())
+    // Any hex suffix is accepted so an older cached camera page still maps to its
+    // phone. A hyphen-free suffix means at most one owner can match.
+    owners.iter().map(String::as_str).find(|owner| {
+        stream
+            .strip_prefix(owner)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
     })
 }
 
