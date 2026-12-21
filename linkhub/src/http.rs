@@ -1914,26 +1914,66 @@ fn require_experiments(state: &AppState) -> Result<&ExperimentStore, ApiError> {
         .ok_or_else(|| ApiError::NotFound("Experiment logging is not configured".to_owned()))
 }
 
-/// The phone camera URL (with QR code), the connected phones, and the
-/// recordings received for the running experiment.
+/// Browser URL and a QR payload that also advertises native HTTP capture.
+struct CameraUrls {
+    browser: Option<String>,
+    qr: String,
+}
+
+fn camera_urls(camera: CameraConfig) -> Result<CameraUrls, String> {
+    let native = format!(
+        "{}/camera",
+        crate::tls::lan_url(camera.address, camera.http_port, "http")?
+    );
+    let browser = camera
+        .https_port
+        .map(|port| {
+            crate::tls::lan_url(camera.address, port, "https").map(|url| format!("{url}/camera"))
+        })
+        .transpose()?;
+    let qr = match &browser {
+        Some(browser) => {
+            let mut url = reqwest::Url::parse(browser)
+                .map_err(|error| format!("Cannot encode camera QR URL: {error}"))?;
+            url.query_pairs_mut().append_pair("native_http", &native);
+            url.into()
+        }
+        None => native,
+    };
+    Ok(CameraUrls { browser, qr })
+}
+
+/// Camera connection details and recordings received for the running experiment.
 async fn camera_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     let store = require_experiments(&state)?;
-    let url = match state.camera {
-        None => Err("HTTPS is off; start LinkHub with --https-port for phone cameras".to_owned()),
-        Some(camera) => crate::tls::lan_url(camera.address, camera.https_port, "https")
-            .map(|url| format!("{url}/camera")),
+    let (url, qr_url, reason) = match state.camera.map(camera_urls) {
+        Some(Ok(urls)) => {
+            let reason = urls.browser.is_none().then(|| {
+                "HTTPS is off: scan this QR inside the native camera app. Browser capture requires --https-port."
+                    .to_owned()
+            });
+            (urls.browser, Some(urls.qr), reason)
+        }
+        Some(Err(reason)) => (None, None, Some(reason)),
+        None => (
+            None,
+            None,
+            Some("LAN camera access is not configured.".to_owned()),
+        ),
     };
-    let (url, reason) = match url {
-        Ok(url) => (Some(url), None),
-        Err(reason) => (None, Some(reason)),
-    };
-    let qr_svg = url.as_deref().and_then(|url| {
-        QrCode::new(url.as_bytes()).ok().map(|code| {
-            code.render::<qrcode::render::svg::Color>()
-                .min_dimensions(240, 240)
-                .build()
+    let qr_svg = qr_url
+        .as_deref()
+        .map(|url| {
+            let code = QrCode::new(url.as_bytes()).map_err(|error| {
+                ApiError::Conflict(format!("Camera QR generation failed: {error}"))
+            })?;
+            Ok::<_, ApiError>(
+                code.render::<qrcode::render::svg::Color>()
+                    .min_dimensions(240, 240)
+                    .build(),
+            )
         })
-    });
+        .transpose()?;
     let active = store.active();
     let videos = match &active {
         Some(active) => store.cameras.videos(active.id).await,
@@ -2731,7 +2771,8 @@ mod tests {
                     time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
                     camera: Some(CameraConfig {
                         address: listen.parse().unwrap(),
-                        https_port: 9443,
+                        http_port: 9080,
+                        https_port: Some(9443),
                     }),
                 }),
                 None,
@@ -2751,6 +2792,85 @@ mod tests {
         task.abort();
     }
 
+    #[test]
+    fn camera_urls_embed_native_http_without_changing_browser_address() {
+        for address in ["192.168.1.20", "fd00::20"] {
+            let urls = camera_urls(CameraConfig {
+                address: address.parse().unwrap(),
+                http_port: 9080,
+                https_port: Some(9443),
+            })
+            .unwrap();
+            let browser = reqwest::Url::parse(urls.browser.as_ref().unwrap()).unwrap();
+            assert_eq!(browser.scheme(), "https");
+            assert_eq!(browser.port(), Some(9443));
+            assert_eq!(browser.query(), None);
+            let qr = reqwest::Url::parse(&urls.qr).unwrap();
+            assert_eq!(qr.path(), "/camera");
+            let pairs: Vec<_> = qr.query_pairs().collect();
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(pairs[0].0, "native_http");
+            let native = reqwest::Url::parse(&pairs[0].1).unwrap();
+            assert_eq!(native.scheme(), "http");
+            assert_eq!(native.host(), browser.host());
+            assert_eq!(native.port(), Some(9080));
+            assert_eq!(native.path(), "/camera");
+        }
+    }
+
+    #[tokio::test]
+    async fn camera_urls_support_native_http_without_https() {
+        let temp = TempDir::new().expect("temp directory");
+        let config = JournalConfig::for_directory(temp.path().join("journal"), Uuid::new_v4());
+        let (journal, task) = JournalHandle::start(config).await.expect("journal");
+        let camera_config = CameraConfig {
+            address: "192.168.1.20".parse().unwrap(),
+            http_port: 9080,
+            https_port: None,
+        };
+        assert_eq!(
+            camera_urls(camera_config).unwrap().qr,
+            "http://192.168.1.20:9080/camera"
+        );
+        assert!(
+            camera_urls(CameraConfig {
+                address: "127.0.0.1".parse().unwrap(),
+                ..camera_config
+            })
+            .is_err()
+        );
+        let app = router_with_motor_and_static(
+            journal.clone(),
+            None,
+            None,
+            Some(ExperimentConfig {
+                directory: temp.path().join("experiments"),
+                time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
+                camera: Some(camera_config),
+                gopro: None,
+            }),
+            None,
+            false,
+            None,
+        );
+        let (status, camera) = json_response(
+            &app,
+            Request::get("/v1/camera").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(camera["url"], Value::Null);
+        assert!(camera["qr_svg"].as_str().unwrap().contains("<svg"));
+        assert!(
+            camera["reason"]
+                .as_str()
+                .unwrap()
+                .contains("native camera app")
+        );
+        journal.shutdown().await.unwrap();
+        task.await.unwrap();
+    }
+
     #[tokio::test]
     async fn camera_phones_register_independently_and_upload_video_chunks() {
         let temp = TempDir::new().expect("temp directory");
@@ -2766,7 +2886,8 @@ mod tests {
                 time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
                 camera: Some(CameraConfig {
                     address: "192.168.1.20".parse().unwrap(),
-                    https_port: 9443,
+                    http_port: 9080,
+                    https_port: Some(9443),
                 }),
             }),
             None,

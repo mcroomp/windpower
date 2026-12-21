@@ -100,6 +100,7 @@ The detailed boundary and proposal live in [linkhub.md](design/linkhub.md).
 | Rust gateway, service commands, and HTTP API usage | [linkhub/README.md](linkhub/README.md) |
 | MAVLink codec, transactions, and file/log transfer protocols | [mavlink-protocol README](linkhub/mavlink-protocol/README.md) |
 | Browser telemetry, control, and 3D visualization | [linkhub-ui/README.md](linkhub-ui/README.md) |
+| Native iPhone experiment camera | [cameracapture/nativeios/README.md](cameracapture/nativeios/README.md) |
 | Shared typed Python HTTP client | [linkhub_client/README.md](linkhub_client/README.md) |
 | Production phase planning and winch protocol | [groundstation/](groundstation/) |
 | Hardware calibration | [design/calibration.md](design/calibration.md) |
@@ -158,6 +159,7 @@ load unrelated documents.
 | [linkhub/README.md](linkhub/README.md) | Build, run, CLI, HTTP usage and journal queries |
 | [mavlink-protocol README](linkhub/mavlink-protocol/README.md) | Stable MAVLink protocol crate, pinned definitions and generation workflow |
 | [linkhub-ui/README.md](linkhub-ui/README.md) | Browser UI setup and behavior |
+| [cameracapture/nativeios/README.md](cameracapture/nativeios/README.md) | Native iPhone capture, direct installation, pairing, validation, and App Store distribution |
 | [loadcell/README.md](loadcell/README.md) | Standalone ESP32/HX711 sensor firmware, build, wiring, configuration, and CSV transport |
 | [linkhub_client/README.md](linkhub_client/README.md) | Typed Python HTTP client |
 | [envelope/CLAUDE.md](envelope/CLAUDE.md) | Agent notes for the flight-envelope package |

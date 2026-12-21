@@ -16,8 +16,8 @@
 //! heartbeats; a phone seen within [`CAMERA_TIMEOUT`] is listed as connected.
 //! While an experiment runs, each phone uploads its recording as ordered
 //! chunks appended to `video-<stream>.<ext>` in the experiment directory.
-//! Uploads stay accepted for [`VIDEO_GRACE`] after stop so phones can deliver
-//! their final chunk. FFmpeg remuxes completed recordings without re-encoding
+//! After stop, each new fragment resets [`VIDEO_UPLOAD_IDLE_TIMEOUT`].
+//! FFmpeg remuxes completed recordings without re-encoding
 //! to write duration and seek indexes.
 
 use crate::{
@@ -52,7 +52,9 @@ mod phone_task;
 mod snapshot;
 mod vehicle;
 
-pub use camera::{CAMERA_TIMEOUT, CameraCapture, CameraPhone, VIDEO_GRACE, VideoStream};
+pub use camera::{
+    CAMERA_TIMEOUT, CameraCapture, CameraPhone, VIDEO_UPLOAD_IDLE_TIMEOUT, VideoStream,
+};
 pub use gopro::GoProConfig;
 use journal_task::JournalTask;
 pub use onboard_logs_task::OnboardLogProgress;
@@ -80,7 +82,8 @@ pub struct ExperimentConfig {
 #[derive(Clone, Copy, Debug)]
 pub struct CameraConfig {
     pub address: IpAddr,
-    pub https_port: u16,
+    pub http_port: u16,
+    pub https_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, Serialize)]

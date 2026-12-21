@@ -35,8 +35,24 @@ fn recording_stream_ownership_distinguishes_devices_and_generated_suffixes() {
         camera::video_owner("phone-abcd-1234", &owners),
         Some("phone-abcd")
     );
+    assert_eq!(
+        camera::video_owner("phone-1234abcd", &owners),
+        Some("phone")
+    );
+    assert_eq!(
+        camera::video_owner("phone-abcd-1234abcd", &owners),
+        Some("phone-abcd")
+    );
+    assert_eq!(camera::video_owner("phone-", &owners), None);
     assert_eq!(camera::video_owner("phone-xyz1", &owners), None);
+    assert_eq!(camera::video_owner("phone-", &owners), None);
     assert_eq!(camera::video_owner("other-1234", &owners), Some("other"));
+    // Older camera pages used eight-digit recording suffixes.
+    assert_eq!(
+        camera::video_owner("other-4ae2af94", &owners),
+        Some("other")
+    );
+    assert_eq!(camera::video_owner("phone-abcd12", &owners), Some("phone"));
 }
 
 #[tokio::test]
@@ -638,6 +654,146 @@ async fn saves_only_the_experiment_window_and_rejects_overlap() {
 }
 
 #[tokio::test]
+async fn new_video_fragments_extend_uploads_but_retries_do_not() {
+    let temp = TempDir::new().unwrap();
+    let (journal, journal_task) = JournalHandle::start(JournalConfig::for_directory(
+        temp.path().join("journal"),
+        Uuid::new_v4(),
+    ))
+    .await
+    .unwrap();
+    let cameras = camera::PhoneCameras::new(journal.clone());
+    let id = Uuid::new_v4();
+    cameras.heartbeat("phone", "Phone", None, None).unwrap();
+    cameras.begin(id, temp.path().to_owned()).await;
+    cameras
+        .append_video(id, "phone-abcd", 0, false, "video/mp4", b"a")
+        .await
+        .unwrap();
+    cameras.end().await;
+    tokio::time::pause();
+    for sequence in 1..=2 {
+        tokio::time::advance(Duration::from_secs(100)).await;
+        cameras
+            .append_video(id, "phone-abcd", sequence, false, "video/mp4", b"b")
+            .await
+            .expect("each new fragment extends the upload window");
+    }
+    tokio::time::advance(VIDEO_UPLOAD_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+    cameras.heartbeat("phone", "Phone", Some(id), None).unwrap();
+    let repeated = cameras
+        .append_video(id, "phone-abcd", 0, false, "video/mp4", b"a")
+        .await
+        .unwrap();
+    assert_eq!((repeated.chunks, repeated.bytes), (3, 3));
+    assert!(matches!(
+        cameras
+            .append_video(id, "phone-abcd", 4, false, "video/mp4", b"gap")
+            .await,
+        Err(ExperimentError::VideoOutOfOrder(_))
+    ));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(
+        cameras
+            .append_video(id, "phone-abcd", 3, true, "video/mp4", b"late")
+            .await,
+        Err(ExperimentError::VideoClosed(_))
+    ));
+    assert_eq!(
+        std::fs::read(temp.path().join("video-phone-abcd.mp4")).unwrap(),
+        b"abb"
+    );
+    journal.shutdown().await.unwrap();
+    journal_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn phone_finalizes_after_uploading_fragments_beyond_two_minutes() {
+    let temp = TempDir::new().unwrap();
+    let recording = video_fixture(temp.path(), "mp4").await;
+    let (journal, journal_task) = JournalHandle::start(JournalConfig::for_directory(
+        temp.path().join("journal"),
+        Uuid::new_v4(),
+    ))
+    .await
+    .unwrap();
+    let store = ExperimentStore::new(
+        temp.path().join("experiments"),
+        journal.clone(),
+        None,
+        Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
+    );
+    store
+        .cameras
+        .heartbeat("phone", "Phone", None, None)
+        .unwrap();
+    let active = store.start("Slow phone", "", None).await.unwrap();
+    let parts: Vec<_> = recording.chunks(recording.len().div_ceil(3)).collect();
+    store
+        .cameras
+        .append_video(active.id, "phone-abcd", 0, false, "video/mp4", parts[0])
+        .await
+        .unwrap();
+    store.stop().await.unwrap();
+    tokio::time::pause();
+    for (sequence, data) in parts.iter().enumerate().skip(1) {
+        tokio::time::advance(Duration::from_secs(100)).await;
+        store
+            .cameras
+            .append_video(
+                active.id,
+                "phone-abcd",
+                sequence as u64,
+                false,
+                "video/mp4",
+                data,
+            )
+            .await
+            .unwrap();
+    }
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let job = store.artifacts.status.get(active.id).await.unwrap();
+    let phone = job
+        .tasks
+        .iter()
+        .find(|task| task.id == "phone:phone")
+        .unwrap();
+    assert_eq!(phone.state, ArtifactState::Running);
+    store
+        .cameras
+        .append_video(
+            active.id,
+            "phone-abcd",
+            parts.len() as u64,
+            true,
+            "video/mp4",
+            b"",
+        )
+        .await
+        .expect("empty final marker accepted after the buffered fragments");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let job = store.artifacts.status.get(active.id).await.unwrap();
+            let phone = job
+                .tasks
+                .iter()
+                .find(|task| task.id == "phone:phone")
+                .unwrap();
+            if phone.state == ArtifactState::Complete {
+                break;
+            }
+            assert_ne!(phone.state, ArtifactState::Failed, "{:?}", phone.error);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    journal.shutdown().await.unwrap();
+    journal_task.await.unwrap();
+}
+
+#[tokio::test]
 async fn appends_ordered_video_chunks_until_after_stop() {
     let temp = TempDir::new().expect("temp directory");
     let config = JournalConfig::for_directory(temp.path().join("journal"), Uuid::new_v4());
@@ -860,6 +1016,7 @@ async fn finalizes_video_with_seek_indexes_and_unchanged_packets() {
         let finalized = std::fs::read(&path).expect("indexed video");
         assert_eq!(bytes, finalized.len() as u64);
         assert!(!path.with_extension(format!("indexed.{extension}")).exists());
+        assert!(!path.with_extension("source.mp4").exists());
         if extension == "mp4" {
             let mut boxes = Vec::new();
             let mut remaining = finalized.as_slice();
@@ -934,6 +1091,48 @@ async fn finalizes_video_with_seek_indexes_and_unchanged_packets() {
             vec![frame_hashes(&decoded)[14].clone()]
         );
     }
+}
+
+#[tokio::test]
+async fn finalizes_timestamped_mp4_preserving_exact_original() {
+    let temp = TempDir::new().expect("temp directory");
+    let mut recording = video_fixture(temp.path(), "mp4").await;
+    recording.extend_from_slice(&32_u32.to_be_bytes());
+    recording.extend_from_slice(b"prft");
+    recording.extend_from_slice(&[1, 0, 0, 0]);
+    recording.extend_from_slice(&1_u32.to_be_bytes());
+    recording.extend_from_slice(&0xe234_1234_5678_0000_u64.to_be_bytes());
+    recording.extend_from_slice(&0_u64.to_be_bytes());
+    let path = temp.path().join("video-native.mp4");
+    std::fs::write(&path, &recording).expect("recording");
+    finalize_video(&path).await.expect("finalize");
+    let source = path.with_extension("source.mp4");
+    assert_eq!(
+        std::fs::read(&source).expect("timestamped original"),
+        recording
+    );
+    let packets = |file: &Path| {
+        vec![
+            "-v".to_owned(),
+            "error".into(),
+            "-i".into(),
+            file.to_str().expect("path").to_owned(),
+            "-map".into(),
+            "0:v".into(),
+            "-c".into(),
+            "copy".into(),
+            "-f".into(),
+            "framehash".into(),
+            "-".into(),
+        ]
+    };
+    let source_args = packets(&source);
+    let indexed_args = packets(&path);
+    let source_refs: Vec<_> = source_args.iter().map(String::as_str).collect();
+    let indexed_refs: Vec<_> = indexed_args.iter().map(String::as_str).collect();
+    let original_packets = frame_hashes(&ffmpeg(&source_refs).await);
+    assert_eq!(original_packets.len(), 20);
+    assert_eq!(frame_hashes(&ffmpeg(&indexed_refs).await), original_packets);
 }
 
 #[tokio::test]
