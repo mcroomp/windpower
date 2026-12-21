@@ -4,6 +4,7 @@ import type {
   CsvStatus,
   DiagnosticBatch,
   ExperimentInfo,
+  ExperimentFinalization,
   JsonObject,
   LinkHubStatus,
   MessageBatch,
@@ -163,6 +164,42 @@ export class LinkHubApi {
 
   stopExperiment(experimentId: string): Promise<SavedExperiment> {
     return this.request("POST", "/v1/experiment/stop", { experiment_id: experimentId }, AbortSignal.timeout(120_000));
+  }
+
+  async latestExperimentFinalization(): Promise<ExperimentFinalization | null> {
+    return (await this.request<{ finalization: ExperimentFinalization | null }>(
+      "GET", "/v1/experiment/finalization", undefined, AbortSignal.timeout(3_000),
+    )).finalization;
+  }
+
+  experimentFilesUrl(id: string): string {
+    const path = `/v1/experiment/${encodeURIComponent(id)}/files`;
+    return this.baseUrl ? new URL(path, this.baseUrl).toString() : path;
+  }
+
+  async experimentFinalization(id: string): Promise<ExperimentFinalization> {
+    return (await this.request<{ finalization: ExperimentFinalization }>(
+      "GET", `/v1/experiment/${encodeURIComponent(id)}/finalization`, undefined, AbortSignal.timeout(3_000),
+    )).finalization;
+  }
+
+  async retryExperimentFinalization(id: string): Promise<ExperimentFinalization> {
+    return (await this.request<{ finalization: ExperimentFinalization }>(
+      "POST", `/v1/experiment/${encodeURIComponent(id)}/finalization/retry`, {}, AbortSignal.timeout(10_000),
+    )).finalization;
+  }
+
+  async cancelExperimentFinalization(id: string): Promise<ExperimentFinalization> {
+    return (await this.request<{ finalization: ExperimentFinalization }>(
+      "POST", `/v1/experiment/${encodeURIComponent(id)}/finalization/cancel`,
+      undefined, AbortSignal.timeout(10_000),
+    )).finalization;
+  }
+
+  async acknowledgeExperimentFinalization(id: string): Promise<ExperimentFinalization> {
+    return (await this.request<{ finalization: ExperimentFinalization }>(
+      "POST", `/v1/experiment/${encodeURIComponent(id)}/finalization/acknowledge`, {}, AbortSignal.timeout(3_000),
+    )).finalization;
   }
 
   cameraStatus(): Promise<CameraStatus> {

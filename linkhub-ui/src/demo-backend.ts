@@ -196,6 +196,12 @@ export class DemoBackend {
       }
       if (path.startsWith("/v1/motor")) return json({ message: READ_ONLY }, 403);
       if (method === "GET" && path === "/v1/experiment") return json({ active: null });
+      if (method === "GET" && path === "/v1/experiment/finalization") return json({ finalization: null });
+      if (method === "GET" && path === "/v1/camera") return json({
+        now_ns: Math.round(this.now() * 1e9), url: null, reason: READ_ONLY, qr_svg: null,
+        phones: [], videos: [], experiment_id: null,
+        gopro: { enabled: false, model: null, state: "disabled", error: null },
+      });
       if (path.startsWith("/v1/experiment")) return json({ message: READ_ONLY }, 403);
       if (method === "GET" && path === "/v1/status") {
         return json({ service: "LinkHub recorded SITL replay", api_version: 1, run_id: GENERATION, cursor: this.cursor });

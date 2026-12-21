@@ -18,7 +18,13 @@ function describePhone(phone: CameraPhone, camera: CameraStatus): string {
   const capture = phone.capture;
   const resolution = capture?.width && capture.height ? `${capture.width} × ${capture.height}` : "resolution unavailable";
   const frameRate = capture?.frame_rate ? `${Number(capture.frame_rate.toFixed(2))} fps` : "frame rate unavailable";
-  return `${status} · ${resolution} · ${frameRate}`;
+  const bitrate = capture?.video_bits_per_second != null
+    ? `${capture.video_bits_per_second.toLocaleString()} bits per second (encoder target)` : "bitrate unavailable";
+  const mimeType = capture?.mime_type;
+  const codec = mimeType?.match(/(?:^|;)\s*codecs\s*=\s*"?([^";]+)/i)?.[1];
+  const encoding = mimeType
+    ? `${mimeType.split(";")[0]} · codec: ${codec ?? "not reported by browser"}` : "codec unavailable";
+  return `${status} · ${resolution} · ${frameRate} · ${bitrate} · ${encoding}`;
 }
 
 function listItems(lines: string[], empty: string): HTMLLIElement[] {
@@ -134,14 +140,17 @@ export class CameraPanel {
     const recording = camera.experiment_id
       ? camera.phones.filter((phone) => recordingProblem(phone, camera) === null)
       : [];
-    const verified = camera.experiment_id && camera.phones.length > 0
-      ? ` · ${recording.length}/${camera.phones.length} verified`
+    const count = camera.phones.length + Number(camera.gopro.enabled);
+    const verifiedCount = recording.length + Number(camera.gopro.enabled && camera.gopro.state === "recording");
+    const verified = camera.experiment_id && count > 0
+      ? ` · ${verifiedCount}/${count} verified`
       : "";
-    this.button.textContent = `📷 ${camera.phones.length} camera${camera.phones.length === 1 ? "" : "s"}${verified}`;
-    this.button.classList.toggle("recording", recording.length > 0 && recording.length === camera.phones.length);
-    this.button.title = camera.phones.length
-      ? camera.phones.map((phone) => describePhone(phone, camera)).join("\n")
-      : "No phone camera connected; click to show the QR code";
+    const gopro = camera.gopro.enabled
+      ? `GoPro (${camera.gopro.model ?? "required camera"}): ${camera.gopro.state}${camera.gopro.error ? ` — ${camera.gopro.error}` : ""}` : null;
+    this.button.textContent = `📷 ${count} camera${count === 1 ? "" : "s"}${verified}`;
+    this.button.classList.toggle("recording", !!camera.experiment_id && count > 0 && verifiedCount === count);
+    this.button.title = [gopro, ...camera.phones.map((phone) => describePhone(phone, camera))]
+      .filter(Boolean).join("\n") || "No phone camera connected; click to show the QR code";
     if (!this.dialog.open) return;
 
     if (camera.qr_svg !== this.qrSvg) {
@@ -157,7 +166,7 @@ export class CameraPanel {
     }
     this.reason.hidden = !camera.reason;
     this.reason.textContent = camera.reason ?? "";
-    const phonesKey = JSON.stringify(camera.phones.map((phone) => [phone.stream, describePhone(phone, camera)]));
+    const phonesKey = JSON.stringify([gopro, camera.phones.map((phone) => [phone.stream, describePhone(phone, camera)])]);
     if (phonesKey !== this.phonesKey) {
       this.phonesKey = phonesKey;
       this.phones.replaceChildren(...(camera.phones.length ? camera.phones.map((phone) => {
@@ -178,7 +187,7 @@ export class CameraPanel {
         });
         item.replaceChildren(button);
         return item;
-      }) : listItems([], "No phone connected.")));
+      }) : listItems([], "No phone connected.")), ...(gopro ? listItems([gopro], "") : []));
     }
     if (this.previewStream && !camera.phones.some((phone) => phone.stream === this.previewStream)) {
       this.previewStream = null;

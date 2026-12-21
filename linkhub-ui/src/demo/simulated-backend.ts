@@ -9,7 +9,7 @@ import { enumName, heartbeatState, mavEnum } from "../mav";
 import { sleep } from "../sleep";
 import { TELEMETRY_PROFILES } from "../telemetry-rates";
 import type {
-  ExperimentInfo, JsonObject, LinkHubStatus, MessageRecord, ParameterResult, SavedExperiment,
+  ExperimentFinalization, ExperimentInfo, JsonObject, LinkHubStatus, MessageRecord, ParameterResult, SavedExperiment,
 } from "../types";
 
 const GENERATION = "browser-simulator:1";
@@ -57,6 +57,8 @@ export class SimulatedBackend {
   private simulatedTime = 0;
   private active: ExperimentInfo | null = null;
   private experimentNumber = 0;
+  private readonly finalizations = new Map<string, ExperimentFinalization>();
+  private readonly savedExperiments = new Map<string, SavedExperiment>();
 
   constructor(private readonly clock: () => number = () => performance.now()) {
     this.started = clock();
@@ -253,6 +255,7 @@ export class SimulatedBackend {
           now_ns: Math.round((this.epoch + this.now()) * 1e9), url: null,
           reason: "Demo only: the sample QR contains an example message, not a camera pairing URL. No phone connects and no video is captured.",
           qr_svg: CAMERA_QR_SVG, phones: [], videos: [], experiment_id: this.active?.id ?? null,
+          gopro: { enabled: false, model: null, state: "disabled", error: null },
         });
       }
       if (method === "GET" && path === "/v1/diagnostics/events") return json({ records: [], next_cursor: this.cursor });
@@ -270,6 +273,26 @@ export class SimulatedBackend {
         return json(readJournal(this.journal, this.sequence, this.epoch + this.now(), url));
       }
       if (path === "/v1/experiment" && method === "GET") return json({ active: this.active });
+      if (path === "/v1/experiment/finalization" && method === "GET") {
+        return json({ finalization: [...this.finalizations.values()].reverse().find((job) => !job.acknowledged) ?? null });
+      }
+      const finalizationRoute = /^\/v1\/experiment\/([^/]+)\/finalization(?:\/(retry|acknowledge|cancel))?$/.exec(path);
+      if (finalizationRoute) {
+        const job = this.finalizations.get(decodeURIComponent(finalizationRoute[1]!));
+        if (!job) throw new DemoRequestError("Unknown demo finalization", 404);
+        const action = finalizationRoute[2];
+        if ((!action && method !== "GET") || (action && method !== "POST")) throw new DemoRequestError("Unsupported method", 405);
+        if (action === "cancel") {
+          if (!job.complete) job.cancel_requested = true;
+          for (const task of job.tasks) {
+            if (!task.cancellable || !["pending", "running"].includes(task.state)) continue;
+            task.state = "cancelled";
+            task.phase = "Cancelled; browser memory retained, no data saved";
+          }
+        }
+        if (action === "acknowledge") job.acknowledged = true;
+        return json({ finalization: job });
+      }
       if (path === "/v1/experiment/start" && method === "POST") {
         if (this.active) throw new DemoRequestError("An experiment is already running", 409);
         const name = text(body.name, "Experiment name");
@@ -291,6 +314,8 @@ export class SimulatedBackend {
         return json({ label, cursor: this.cursor, elapsed_s: active.elapsed_ns / 1e9 });
       }
       if ((path === "/v1/experiment/prepare-stop" || path === "/v1/experiment/stop") && method === "POST") {
+        const previous = typeof body.experiment_id === "string" ? this.savedExperiments.get(body.experiment_id) : null;
+        if (previous && path.endsWith("/stop")) return json(previous);
         const active = this.requireExperiment();
         if (body.experiment_id !== active.id) throw new DemoRequestError("Experiment changed", 409);
         active.stopping = true;
@@ -311,6 +336,18 @@ export class SimulatedBackend {
           end_cursor: this.cursor, record_count: this.sequence - Number(active.start_cursor.slice(3)), path: null,
         };
         this.active = null;
+        this.savedExperiments.set(active.id, saved);
+        this.finalizations.set(active.id, {
+          experiment_id: active.id, name: active.name, directory: "Demo: browser memory only — no experiment data saved",
+          complete: true, acknowledged: false, cancel_requested: false,
+          tasks: [
+            { id: "journal", label: "Simulated journal window", state: "complete", phase: "Simulated completion only; no data saved" },
+            { id: "phones", label: "Phone recordings", state: "skipped", phase: "Demo: no phones connected or videos saved" },
+            { id: "gopro", label: "GoPro", state: "skipped", phase: "Demo: GoPro disabled" },
+            { id: "onboard_logs", label: "Onboard logs", state: "skipped", phase: "Demo: onboard downloads disabled" },
+          ].map((task) => ({ ...task, state: task.state as "complete" | "skipped",
+            received_bytes: 0, total_bytes: null, error: null, retryable: false, cancellable: false })),
+        });
         return json(saved);
       }
       if (path === "/v1/motor" && method === "GET") return json(this.model.motorStatus(this.now()));

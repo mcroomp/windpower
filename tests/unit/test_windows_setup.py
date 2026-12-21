@@ -25,6 +25,14 @@ def write_cmd(path: Path, source: str) -> None:
     path.write_text(textwrap.dedent(source).lstrip(), encoding="ascii", newline="\r\n")
 
 
+def link_or_copy(source: Path, target: Path) -> None:
+    """Hard links cannot cross drives (e.g. repository on E:, temp on C:)."""
+    try:
+        target.hardlink_to(source)
+    except OSError:
+        shutil.copy2(source, target)
+
+
 @pytest.fixture
 def bootstrap(tmp_path: Path, mock_server_exe: Path) -> tuple[Path, Path, Path, dict[str, str]]:
     project = tmp_path / "project with spaces"
@@ -208,7 +216,6 @@ def test_esp_launcher_configures_csv_and_preserves_configured_connection(
     write_cmd(project / "run_linkhub_ui.cmd", r"""
         @echo off
         echo launcher %*>>"%MOCK_LOG%"
-        echo mapping %LINKHUB_CSV_MAP%>>"%MOCK_LOG%"
         exit /b 17
     """)
     result = run_script(bootstrap, "run_linkhub_esp.cmd", "--configure-firewall", "--build")
@@ -220,8 +227,7 @@ def test_esp_launcher_configures_csv_and_preserves_configured_connection(
         assert "LinkHub was not started" in result.stdout
     else:
         assert result.returncode == 17
-        assert calls[1] == 'launcher --configure-firewall --build "tcp:flight-controller.example:5760" auto 8999'
-        assert calls[2] == f"mapping {project / 'linkhub' / 'csv-map.json'}"
+        assert calls[1] == f'launcher --csv-map "{project / "linkhub" / "csv-map.json"}" --configure-firewall --build "tcp:flight-controller.example:5760" auto 8999'
 
 
 @WINDOWS_ONLY
@@ -457,7 +463,7 @@ def test_local_node_installer(
     install = project / ".tools" / "node"
     install.mkdir(parents=True)
     if scenario in ("current", "install-only-existing", "install-only-incomplete"):
-        os.link(node, install / "node.exe")
+        link_or_copy(Path(node), install / "node.exe")
     if scenario in ("current", "install-only-existing"):
         (install / "npm.cmd").write_text("@exit /b 0")
     if scenario in ("upgrade", "checksum", "no-release", "network"):
@@ -507,7 +513,13 @@ def test_local_node_installer(
             $name = [IO.Path]::GetFileNameWithoutExtension($LiteralPath)
             $extracted = Join-Path $DestinationPath $name
             New-Item -ItemType Directory -Path $extracted | Out-Null
-            New-Item -ItemType HardLink -Path (Join-Path $extracted 'node.exe') -Target $env:TEST_NODE | Out-Null
+            $target = Join-Path $extracted 'node.exe'
+            # Hard links cannot cross drives (repository and temp may differ).
+            try {
+                New-Item -ItemType HardLink -Path $target -Target $env:TEST_NODE -ErrorAction Stop | Out-Null
+            } catch {
+                Copy-Item -LiteralPath $env:TEST_NODE -Destination $target
+            }
             '@exit /b 0' | Set-Content (Join-Path $extracted 'npm.cmd')
         }
         & $args[0] -RepoRoot $args[1] -NodeMajor $args[2] `
@@ -754,20 +766,26 @@ def test_launcher_rebuilds_incompatible_binary_before_starting(
 
 
 @WINDOWS_ONLY
-def test_launcher_preserves_environment_defaults_and_explicit_baud(
+def test_launcher_uses_local_yaml_and_explicit_overrides_without_environment_defaults(
     bootstrap: tuple[Path, Path, Path, dict[str, str]],
 ):
     server_artifacts(bootstrap)
+    project = bootstrap[0]
+    config = project / "linkhub.local.yaml"
+    config.write_text("connection: auto\nport: 9000\n", encoding="ascii")
     bootstrap[3].update({
         "LINKHUB_CONNECTION": "COM42",
         "LINKHUB_BAUD": "115200",
         "LINKHUB_PORT": "9124",
     })
-    result = run_script(bootstrap, "run_linkhub_ui.cmd")
+    result = run_script(bootstrap, "run_linkhub_ui.cmd", "COM43", "57600", "9125")
     assert result.returncode == 7
-    assert '--connection "COM42"' in result.stdout
-    assert '--baud "115200"' in result.stdout
-    assert '--port "9124"' in result.stdout
+    assert f'--config "{config}"' in result.stdout
+    assert '--connection "COM43"' in result.stdout
+    assert '--baud "57600"' in result.stdout
+    assert '--port "9125"' in result.stdout
+    assert "COM42" not in result.stdout
+    assert "--listen" not in result.stdout
     assert not commands(bootstrap)
 
 
@@ -789,7 +807,7 @@ def test_launcher_configures_firewall_only_when_requested(
     assert len(calls) == 1
     assert f'-File "{project / "scripts" / "configure_linkhub_firewall.ps1"}"' in calls[0]
     assert f'-ProgramPath "{project / "linkhub" / "target" / "release" / "linkhub.exe"}"' in calls[0]
-    assert '-HttpPort "9123" -HttpsPort "9444"' in calls[0]
+    assert '-HttpPort "9123" -HttpsPort "9443"' in calls[0]
     assert ("MOCK_SERVER" in result.stdout) is not fails
     if fails:
         assert "Firewall configuration failed or was cancelled" in result.stdout

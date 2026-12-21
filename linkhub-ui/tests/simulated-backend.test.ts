@@ -118,6 +118,14 @@ describe("interactive browser simulator", () => {
       expect(writes.some((value) => value.includes("RPM unavailable"))).toBe(false);
       expect(writes.some((value) => value.includes("onboard logs"))).toBe(false);
       expect(await api.experiment()).toBeNull();
+      const finalization = await api.latestExperimentFinalization();
+      expect(finalization).toMatchObject({ complete: true, acknowledged: false });
+      expect(finalization!.directory).toContain("no experiment data saved");
+      expect(finalization!.tasks.map(({ state }) => state)).toEqual(["complete", "skipped", "skipped", "skipped"]);
+      expect(experiment.finalization.directoryUrl).toBeNull();
+      expect((await api.cancelExperimentFinalization(finalization!.experiment_id)).tasks).toEqual(finalization!.tasks);
+      await experiment.finalization.acknowledge();
+      expect(await api.latestExperimentFinalization()).toBeNull();
       expect(network).not.toHaveBeenCalled();
     } finally {
       telemetry.stop();

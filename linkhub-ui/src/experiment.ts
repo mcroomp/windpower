@@ -1,5 +1,6 @@
 import type { LinkHubApi } from "./api";
 import { recordingProblem } from "./camera-recording";
+import { ExperimentFinalizer } from "./experiment-finalization";
 import { isArmed } from "./mav";
 import type { PassiveController } from "./passive";
 import type { TelemetryStore } from "./telemetry";
@@ -41,6 +42,10 @@ type ExperimentApi = Pick<
   LinkHubApi,
   "experiment" | "startExperiment" | "stopExperiment" | "prepareExperimentStop" | "markExperiment"
   | "status" | "cameraStatus" | "onboardLogEvents"
+  | "latestExperimentFinalization" | "experimentFinalization" | "retryExperimentFinalization"
+  | "acknowledgeExperimentFinalization"
+  | "experimentFilesUrl"
+  | "cancelExperimentFinalization"
 >;
 
 export function rotorRpm(record: MessageRecord): number | null {
@@ -96,12 +101,14 @@ export class ExperimentController {
   private elapsedReference = { milliseconds: 0, at: 0 };
   private currentStage: ExperimentStage = "idle";
   private stopping: Promise<SavedExperiment> | null = null;
+  private lastSaved: SavedExperiment | null = null;
   private starting = false;
   private readonly expectedCameras = new Map<string, CameraPhone>();
   private cameraBaseline: Promise<CameraBaseline> | null = null;
   private video: VideoCheck = { state: "pending", detail: "Checking connected cameras…" };
   private videoDeadline = 0;
   private videoWasReady = false;
+  private goproRequired = false;
   private generation = 0;
   private refreshing: Promise<ExperimentInfo | null> | null = null;
   private readonly pendingLogs = new Map<string, { name: string; cursor: string }>();
@@ -110,6 +117,7 @@ export class ExperimentController {
   private rpm: { value: number; at: number } | null = null;
   private readonly listeners = new Set<() => void>();
   private readonly timing: ExperimentTiming;
+  readonly finalization: ExperimentFinalizer;
 
   constructor(
     private readonly api: ExperimentApi,
@@ -119,6 +127,9 @@ export class ExperimentController {
     timing: Partial<ExperimentTiming> = {},
   ) {
     this.timing = { ...DEFAULT_TIMING, ...timing };
+    this.finalization = new ExperimentFinalizer(api, () => {
+      for (const listener of this.listeners) listener();
+    });
     telemetry.onRecord((record) => {
       const value = rotorRpm(record);
       if (value !== null) this.rpm = { value, at: this.timing.now() };
@@ -217,6 +228,9 @@ export class ExperimentController {
 
   refresh(): Promise<ExperimentInfo | null> {
     if (this.starting || this.stopping) return Promise.resolve(this.current);
+    if (this.finalization.artifactsStarted && this.finalization.visible && this.finalization.safety !== null) {
+      return Promise.resolve(this.current);
+    }
     if (this.refreshing) return this.refreshing;
     const task = this.refreshStatus(this.generation).finally(() => {
       if (this.refreshing === task) this.refreshing = null;
@@ -226,10 +240,21 @@ export class ExperimentController {
   }
 
   private async refreshStatus(generation: number): Promise<ExperimentInfo | null> {
-    const active = await this.api.experiment();
+    let active: ExperimentInfo | null;
+    try {
+      active = await this.api.experiment();
+    } catch (error) {
+      if (generation === this.generation) {
+        this.setVideoCheck({ state: "failed", detail: `Experiment status unavailable: ${message(error)}` });
+      }
+      throw error;
+    }
     if (generation !== this.generation) return this.current;
     this.setState(active, active ? "running" : "idle");
     if (!active) return null;
+    if (active.stopping && this.finalization.safety === null && !this.finalization.safetyError) {
+      this.finalization.failSafety("Experiment shutdown was interrupted; retry Stop to confirm motor stop and safe-off.");
+    }
     try {
       const [camera, baseline] = await Promise.all([this.api.cameraStatus(), this.cameraBaseline]);
       if (generation !== this.generation) return this.current;
@@ -239,6 +264,7 @@ export class ExperimentController {
       }
       this.cameraBaseline = null;
       for (const phone of baseline?.phones ?? []) this.expectedCameras.set(phone.stream, phone);
+      if (baseline?.gopro.enabled) this.goproRequired = true;
       const problem = this.checkRecording(active, camera);
       if (problem) {
         const failed = this.videoWasReady || this.timing.now() >= this.videoDeadline;
@@ -247,7 +273,7 @@ export class ExperimentController {
         this.videoWasReady = true;
         this.setVideoCheck({
           state: "ready",
-          detail: this.expectedCameras.size ? "Recordings verified" : "No cameras connected",
+          detail: this.expectedCameras.size || this.goproRequired ? "Recordings verified" : "No cameras connected",
         });
       }
     } catch (error) {
@@ -262,25 +288,30 @@ export class ExperimentController {
     if (this.starting || this.current) throw new Error("An experiment is already active or starting");
     this.starting = true;
     this.invalidateRefresh();
-    this.setState(null, "starting");
-    const baseline = this.api.cameraStatus().catch((error: unknown) => ({ error: message(error) }));
-    let active: ExperimentInfo;
     try {
-      active = await this.api.startExperiment(name, description, this.telemetry.profile);
+      await this.finalization.refresh();
+      if (this.finalization.visible) throw new Error("Acknowledge the previous experiment finalization before starting");
+      if (this.finalization.error) throw new Error(this.finalization.error);
+      this.lastSaved = null;
+      this.setState(null, "starting");
+      const baseline = this.api.cameraStatus().catch((error: unknown) => ({ error: message(error) }));
+      const active = await this.api.startExperiment(name, description, this.telemetry.profile);
+      this.cameraBaseline = baseline;
+      this.write(`Experiment started: ${active.name}`);
+      this.setState(active, "running");
+      return active;
     } catch (error) {
       this.setState(null, "idle");
       this.write(`Experiment start failed: ${message(error)}`, "error");
       throw error;
     } finally {
       this.starting = false;
+      if (this.current) {
+        void this.refresh().catch((error: unknown) => {
+          this.write(`Experiment status unavailable: ${message(error)}`, "error");
+        });
+      }
     }
-    this.cameraBaseline = baseline;
-    this.write(`Experiment started: ${active.name}`);
-    this.setState(active, "running");
-    void this.refresh().catch((error: unknown) => {
-      this.write(`Experiment status unavailable: ${message(error)}`, "error");
-    });
-    return active;
   }
 
   /** Arm and motor actions still require verified experiment checks. */
@@ -296,12 +327,17 @@ export class ExperimentController {
   }
 
   private checkRecording(active: ExperimentInfo, camera: CameraStatus): string | null {
+    if (camera.gopro.enabled) this.goproRequired = true;
     for (const phone of camera.phones) this.expectedCameras.set(phone.stream, phone);
     if (camera.experiment_id !== active.id) return "Camera status does not match the active experiment";
-    return [...this.expectedCameras.values()]
+    const problems = [...this.expectedCameras.values()]
       .map((phone) => recordingProblem(phone, camera))
-      .filter((problem) => problem !== null)
-      .join("; ") || null;
+      .filter((problem) => problem !== null);
+    if (this.goproRequired && (!camera.gopro.enabled || camera.gopro.state !== "recording")) {
+      problems.push(`GoPro (${camera.gopro.model ?? "required camera"}): ${camera.gopro.state}`
+        + (camera.gopro.error ? `: ${camera.gopro.error}` : "; recording not verified"));
+    }
+    return problems.join("; ") || null;
   }
 
   private setVideoCheck(video: VideoCheck): void {
@@ -320,8 +356,13 @@ export class ExperimentController {
 
   stop(): Promise<SavedExperiment> {
     if (this.starting) return Promise.reject(new Error("The experiment is still starting"));
+    if (this.lastSaved) return Promise.resolve(this.lastSaved);
     if (!this.stopping) {
+      if (this.finalization.artifactsStarted && !this.finalization.safetyError) {
+        return Promise.reject(new Error("Experiment is finalizing; retry artifacts, not physical Stop"));
+      }
       this.invalidateRefresh();
+      this.finalization.begin();
       this.stopping = Promise.resolve().then(() => this.shutdown()).finally(() => {
         this.stopping = null;
         for (const listener of this.listeners) listener();
@@ -344,8 +385,11 @@ export class ExperimentController {
       await this.waitForSpinDown();
       await this.disarm();
       this.setStage("saving");
+      this.finalization.beginArtifacts(active.id);
       const saved = await this.api.stopExperiment(active.id);
+      this.lastSaved = saved;
       this.setState(null, "idle");
+      await this.finalization.saved(saved.experiment.id, saved.path);
       if (saved.path === null) {
         this.write(`Experiment finished: ${saved.record_count} records. No experiment data saved.`);
       } else {
@@ -358,7 +402,15 @@ export class ExperimentController {
       return saved;
     } catch (error) {
       const active = this.current && await this.api.experiment().catch(() => this.current);
+      if (this.finalization.artifactsStarted) {
+        this.setState(active, "saving");
+        this.finalization.failArtifacts(error);
+        await this.finalization.refresh();
+        this.write(`Experiment safe-off complete; save/finalization unconfirmed: ${message(error)}`, "error");
+        throw error;
+      }
       this.setState(active, active ? "running" : "idle");
+      this.finalization.failSafety(error);
       this.write(`Experiment stop failed (press Stop to retry): ${message(error)}`, "error");
       throw error;
     }
@@ -395,6 +447,13 @@ export class ExperimentController {
   }
 
   private setStage(stage: ExperimentStage): void {
+    const labels: Partial<Record<ExperimentStage, string>> = {
+      "spin-down": "Waiting for rotor spin-down…",
+      disarming: "Applying safe-off / disarm…",
+      saving: "Safety shutdown complete. Saving journal…",
+    };
+    const detail = labels[stage];
+    if (detail) this.finalization.stage(detail);
     this.setState(this.current, stage);
   }
 
@@ -442,9 +501,11 @@ export class ExperimentController {
     const changed = changedExperiment || this.currentStage !== stage
       || snapshotChanged;
     if (changedExperiment) {
+      if (active) this.lastSaved = null;
       this.expectedCameras.clear();
       this.video = { state: "pending", detail: "Checking connected cameras…" };
       this.videoWasReady = false;
+      this.goproRequired = false;
       this.videoDeadline = this.timing.now() + this.timing.recordingTimeoutMs;
       if (this.current || !active) this.cameraBaseline = null;
     }

@@ -73,6 +73,51 @@ dialect serializes for every message.
 
 ## Run the service
 
+### Local YAML configuration
+
+Copy [linkhub.example.yaml](../linkhub.example.yaml) to `linkhub.local.yaml`
+(gitignored), edit it locally, then launch from the repository root:
+
+```powershell
+.\run_linkhub_ui.cmd --config .\linkhub.local.yaml
+# Or, with an already built executable:
+.\linkhub\target\release\linkhub.exe serve --config .\linkhub.local.yaml
+```
+
+The Windows UI launcher also discovers `linkhub.local.yaml` automatically.
+All `serve` settings use their flag names as YAML keys, with underscores or
+hyphens. Explicit CLI values override YAML; omitted settings retain service
+defaults. YAML paths are relative to the YAML file. Service settings no longer
+come from `LINKHUB_*` environment variables. The ESP companion launcher still
+uses its separate load-cell connection setup and passes its CSV mapping explicitly.
+With YAML, configure firewall ports explicitly using
+[configure_linkhub_firewall.ps1](../scripts/configure_linkhub_firewall.ps1).
+
+The optional `gopro` section requires explicit `enabled`; its supported
+`model` is currently `hero3`. Set `host` and `token` in the same **local** YAML.
+Never commit or share that file, and restrict its filesystem permissions.
+Omit `preset` to retain camera settings, or select `720p120` for the tested
+HERO3 Black preset. `download_originals` defaults to `false`: LinkHub records
+the camera source filenames in `gopro.json` without copying MP4 files to the
+experiment directory. Set `download_originals: true` to fetch originals.
+Launch from a host with camera connectivity, `uv`, and the project environment
+available. Credentials travel to the worker through standard input, not process
+arguments, browser state, or experiment metadata.
+
+Standalone camera operations use the same local YAML:
+
+```powershell
+uv run python -m groundstation.gopro status --config .\linkhub.local.yaml
+uv run python -m groundstation.gopro configure-wifi --config .\linkhub.local.yaml
+```
+
+Wi-Fi provisioning is explicit and prompts for missing network credentials; it
+never changes the host network. Optional `gopro.wifi` settings are `ssid`,
+`passphrase`, and `target_host`; the last is needed to verify association at the
+reserved LAN address. Provisioning secrets are not sent to runtime workers.
+Standalone commands also require `enabled: true`. See [camera ownership and finalization](../design/linkhub.md#artifact-finalization)
+for lifecycle, recovery, cancellation, and hardware acceptance limits.
+
 ### Common examples
 
 Check a DroneBridge BLE connection without starting the LinkHub service:
@@ -182,15 +227,16 @@ Defaults come from `linkhub\src\main.rs`.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
+| `--config` | unset | Local YAML defaults for all service settings and optional camera credentials. Explicit CLI settings take precedence. |
 | `--connection` | `auto` | `tcp:IP:PORT`, `udp:IP:PORT` (remote peer), `udpin:IP:PORT` (local listener), `ble:DEVICE_NAME_OR_ADDRESS`, bare `IP:PORT` (TCP), `auto`, or a serial-port restriction such as `COM7` / `serial:COM7`. Serial values still go through heartbeat-based discovery. |
-| `--dronebridge-url` | unset | Exclusive DroneBridge HTTP origin, e.g. `http://192.168.9.143`. Requires `udp:`. Clears ALL UDP clients and the saved target on graceful stop, then verifies an empty list. Also available through `LINKHUB_DRONEBRIDGE_URL` and on `test-connection`. |
+| `--dronebridge-url` | unset | Exclusive DroneBridge HTTP origin, e.g. `http://192.168.9.143`. Requires `udp:`. Clears ALL UDP clients and the saved target on graceful stop, then verifies an empty list. Also available on `test-connection`. |
 | `--listen` | `127.0.0.1` | HTTP/HTTPS bind address. `run_linkhub_ui.cmd` uses `0.0.0.0` so LAN phones can connect. |
 | `--ip` | off | Use a route-selected local IP instead of `<computername>.local` for wildcard listeners. Startup URLs, the HTTPS certificate, and the camera URL/QR code use the same address. Does not change the bind; explicit `--listen IP` takes precedence. |
 | `--port` | `8999` | HTTP port. |
-| `--https-port` | unset | Also serve over HTTPS with a self-signed certificate kept in `<data-dir>\tls\` (needed for phone cameras). Also `LINKHUB_HTTPS_PORT`; `run_linkhub_ui.cmd` uses `9443`. |
+| `--https-port` | unset | Also serve over HTTPS with a self-signed certificate kept in `<data-dir>\tls\` (needed for phone cameras). Without YAML, `run_linkhub_ui.cmd` uses `9443`. |
 | `--data-dir` | `linkhub-data` | Parent directory where each run creates `<run-id>\run.json` and `<run-id>\journal\`. |
 | `--static-dir` | unset | Optional directory served as fallback static assets. |
-| `--csv-map` | unset | Enable CSV ingestion using this runtime JSON source/column mapping (`LINKHUB_CSV_MAP`). See [CSV ingestion](#generic-csv-ingestion). |
+| `--csv-map` | unset | Enable CSV ingestion using this runtime JSON source/column mapping. See [CSV ingestion](#generic-csv-ingestion). |
 | `--no-cache` | off | Sends `Cache-Control: no-store` on every response. |
 | `--run-id` | random UUID | Override the per-run UUID. |
 | `--flush-ms` | `60000` | Journal flush interval in milliseconds. |
@@ -264,7 +310,13 @@ Routes come from `linkhub\src\http.rs`.
 | `/v1/experiment` | `GET` | The active experiment, including `stopping`, `clock_sync`, monotonic `elapsed_ns` and `snapshot` status, or `{"active": null}`. |
 | `/v1/experiment/start` | `POST` | Start an experiment: `{"name": "...", "description": "..."}`. Synchronize LinkHub UTC, then capture parameters, Lua scripts and firmware in the background. Failed synchronization warns and locks browser/CLI arming and motor starts without preventing recording (see [Experiments](../design/linkhub.md#experiments)). Returns 409 `experiment_running` if one is active. |
 | `/v1/experiment/prepare-stop` | `POST` | With `{experiment_id}`, latch shutdown and stop the bench motor without closing the recording. See [shutdown semantics](../design/linkhub.md#experiments). |
-| `/v1/experiment/stop` | `POST` | With `{experiment_id}`, latch shutdown, stop the bench motor, and save the journal as `mavlog.json`, then download new onboard logs in the background. Returns the path and record count; 409 `experiment_not_running` otherwise. |
+| `/v1/experiment/stop` | `POST` | With `{experiment_id}`, latch shutdown, stop the bench motor, save `mavlog.json`, and dispatch artifact workers. Repeated requests for the stopped run return its saved result without repeating shutdown; a different active run still rejects stale requests. |
+| `/v1/experiment/finalization` | `GET` | Latest unacknowledged artifact job, including after reload or service restart. |
+| `/v1/experiment/{id}/finalization` | `GET` | Persisted per-task outcomes, phases, progress, cancellation and retryability. |
+| `/v1/experiment/{id}/finalization/retry` | `POST` | Retry unfinished retryable artifacts, not physical shutdown or completed artifacts. |
+| `/v1/experiment/{id}/finalization/cancel` | `POST` | Request cancellation of the whole remaining job; required camera stop and journal publication finish first. |
+| `/v1/experiment/{id}/finalization/acknowledge` | `POST` | Acknowledge a terminal job without deleting its data. |
+| `/v1/experiment/{id}/files` | `GET` | Browsable saved-directory index; nested file URLs download artifacts from that run only. |
 | `/v1/experiment/mark` | `POST` | Journal a labelled segment boundary: `{"label": "..."}`. Returns 400 `invalid_mark` for an empty or over-long label; 409 `experiment_not_running` otherwise. |
 | `/v1/camera` | `GET` | Phone camera URL and QR code SVG, connected phones, recordings received for the active experiment, and server `now_ns` for freshness checks. |
 | `/v1/camera/{device}/heartbeat` | `POST` | Phone camera registration: `{"label": "...", "recording": <experiment id or null>}`. Returns `{"active": ...}`. |

@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ExperimentController, formatElapsed } from "../src/experiment";
 import { MavModeFlag } from "../src/generated/protocol";
 import type { PassivePhase } from "../src/passive";
-import type { CameraStatus, DiagnosticBatch, ExperimentInfo, LinkHubStatus, MessageRecord } from "../src/types";
+import type { CameraStatus, DiagnosticBatch, ExperimentFinalization, ExperimentInfo, LinkHubStatus, MessageRecord } from "../src/types";
 
 const INFO: ExperimentInfo = {
   id: "e1", stopping: false, name: "Spin", description: "", run_id: "r1", started_at_ns: 0, start_cursor: "v1:1", directory: "x",
@@ -22,6 +22,7 @@ function withSnapshot(state: ExperimentInfo["snapshot"]["state"], error: string 
 
 function cameraStatus(devices: string[] = [], chunks = 0): CameraStatus {
   return {
+    gopro: { enabled: false, model: null, state: "disabled", error: null },
     now_ns: Date.now() * 1e6,
     url: null, reason: null, qr_svg: null, experiment_id: INFO.id,
     phones: devices.map((stream) => ({
@@ -45,6 +46,15 @@ function setup(rotorRpmAfterSleeps: number[]) {
     cursor: "v1:2", received_time: "", received_time_ns: 0, fields: { name: "SIM_RPM", value },
   });
   const api = {
+    experimentFilesUrl: (id: string) => `/v1/experiment/${encodeURIComponent(id)}/files`,
+    cancelExperimentFinalization: vi.fn(),
+    latestExperimentFinalization: vi.fn(async (): Promise<ExperimentFinalization | null> => null),
+    experimentFinalization: vi.fn(async (): Promise<ExperimentFinalization> => ({
+      experiment_id: INFO.id, name: INFO.name, directory: INFO.directory,
+      tasks: [], complete: true, acknowledged: false, cancel_requested: false,
+    })),
+    retryExperimentFinalization: vi.fn(),
+    acknowledgeExperimentFinalization: vi.fn(),
     experiment: vi.fn(async () => active),
     startExperiment: vi.fn(async () => { active = INFO; return active; }),
     cameraStatus: vi.fn(async (): Promise<CameraStatus> => cameraStatus()),
@@ -89,6 +99,188 @@ function setup(rotorRpmAfterSleeps: number[]) {
 }
 
 describe("experiment controller", () => {
+  it("serializes startup before discovery and refuses concurrent start or stop", async () => {
+    const { api, controller } = setup([]);
+    let resolve!: (value: null) => void;
+    api.latestExperimentFinalization.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const starting = controller.start("Spin", "");
+    await expect(controller.start("Duplicate", "")).rejects.toThrow("already active or starting");
+    await expect(controller.stop()).rejects.toThrow("still starting");
+    expect(api.startExperiment).not.toHaveBeenCalled();
+    expect(api.prepareExperimentStop).not.toHaveBeenCalled();
+    resolve(null);
+    await starting;
+    expect(api.startExperiment).toHaveBeenCalledOnce();
+  });
+
+  it("refuses startup when idle finalization status cannot be verified", async () => {
+    const { api, controller } = setup([]);
+    await controller.finalization.refresh();
+    api.latestExperimentFinalization.mockRejectedValueOnce(new Error("offline"));
+    await expect(controller.start("Spin", "")).rejects.toThrow("offline");
+    expect(api.startExperiment).not.toHaveBeenCalled();
+    expect(controller.stage).toBe("idle");
+  });
+
+  it("does not return the old saved run while a new startup is checking finalization", async () => {
+    const { api, controller } = setup([]);
+    await controller.stop();
+    api.acknowledgeExperimentFinalization.mockResolvedValue({
+      ...controller.finalization.job!, acknowledged: true,
+    });
+    await controller.finalization.acknowledge();
+    let resolve!: (value: null) => void;
+    api.latestExperimentFinalization.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const starting = controller.start("Next", "");
+    await expect(controller.stop()).rejects.toThrow("still starting");
+    resolve(null);
+    await starting;
+    expect(api.stopExperiment).toHaveBeenCalledOnce();
+  });
+
+  it("locks cached readiness after a failed experiment poll and recovers on a fresh response", async () => {
+    const { api, controller } = setup([]);
+    await controller.refresh();
+    expect(controller.controlsReady).toBe(true);
+    api.experiment.mockRejectedValueOnce(new Error("offline"));
+    await expect(controller.refresh()).rejects.toThrow("offline");
+    expect(controller.controlsReady).toBe(false);
+    await controller.refresh();
+    expect(controller.controlsReady).toBe(true);
+  });
+
+  it("can resume physical shutdown after discovering its pending job on reload", async () => {
+    const { api, controller, calls } = setup([]);
+    api.experiment.mockResolvedValue({ ...INFO, stopping: true });
+    api.latestExperimentFinalization.mockResolvedValue({
+      experiment_id: INFO.id, name: INFO.name, directory: INFO.directory,
+      complete: false, acknowledged: false, cancel_requested: false,
+      tasks: [{ id: "journal", label: "Journal", state: "pending", phase: "Waiting",
+        received_bytes: 0, total_bytes: null, error: null, retryable: true, cancellable: false }],
+    });
+    await controller.finalization.refresh();
+    await controller.refresh();
+    expect(controller.stage).toBe("stop-failed");
+    expect(controller.finalization.safetyError).toContain("interrupted");
+    expect(controller.finalization.canAcknowledge).toBe(false);
+    await controller.stop();
+    expect(calls).toEqual(["prepare-stop", "safe-off", "save"]);
+    expect(controller.finalization.safetyError).toBeNull();
+  });
+
+  it("does not reuse the previous stop result for a newly discovered experiment", async () => {
+    const { api, controller } = setup([]);
+    await controller.stop();
+    api.acknowledgeExperimentFinalization.mockResolvedValue({
+      ...controller.finalization.job!, acknowledged: true,
+    });
+    await controller.finalization.acknowledge();
+    const next = { ...INFO, id: "e2" };
+    api.experiment.mockResolvedValue(next);
+    api.prepareExperimentStop.mockResolvedValue({ ...next, stopping: true });
+    api.stopExperiment.mockResolvedValue({
+      experiment: next, stopped_at_ns: 2, end_cursor: "v1:20", record_count: 7, path: "next/mavlog.json",
+    });
+    await controller.refresh();
+    const saved = await controller.stop();
+    expect(saved.experiment.id).toBe("e2");
+    expect(api.prepareExperimentStop).toHaveBeenLastCalledWith("e2");
+    expect(api.stopExperiment).toHaveBeenCalledTimes(2);
+    expect(api.stopExperiment).toHaveBeenLastCalledWith("e2");
+  });
+
+  it("opens immediately, preserves shutdown order, and waits for delayed phone and log artifacts", async () => {
+    const { controller, api, calls } = setup([]);
+    const job: ExperimentFinalization = {
+      experiment_id: INFO.id, name: INFO.name, directory: INFO.directory,
+      complete: false, acknowledged: false, cancel_requested: false,
+      tasks: ["journal", "phone:tripod", "gopro", "onboard_logs"].map((id) => ({
+        id, label: id, state: id === "journal" ? "complete" : id === "gopro" ? "skipped" : "running",
+        phase: "finalizing", received_bytes: 50, total_bytes: 100, error: null, retryable: false, cancellable: false,
+      })),
+    };
+    api.experimentFinalization.mockResolvedValue(job);
+    const stopping = controller.stop();
+    expect(controller.finalization.visible).toBe(true);
+    expect(controller.finalization.safety).toContain("Stopping motor");
+    await stopping;
+    expect(calls).toEqual(["prepare-stop", "safe-off", "save"]);
+    expect(controller.finalization.canAcknowledge).toBe(false);
+    await expect(controller.start("Too early", "")).rejects.toThrow("Acknowledge");
+    job.tasks[1]!.state = "complete";
+    await controller.finalization.refresh();
+    expect(controller.finalization.terminal).toBe(false);
+    job.tasks[3]!.state = "complete";
+    job.complete = true;
+    await controller.finalization.refresh();
+    expect(controller.finalization.canAcknowledge).toBe(true);
+    expect(controller.finalization.visible).toBe(true);
+    await controller.stop();
+    expect(calls).toEqual(["prepare-stop", "safe-off", "save"]);
+  });
+
+  it("keeps artifact status failure explicit and retries artifacts without repeating physical shutdown", async () => {
+    const { controller, api, calls } = setup([]);
+    api.experimentFinalization.mockRejectedValueOnce(new Error("network down"));
+    await controller.stop();
+    expect(controller.finalization.error).toContain("network down");
+    expect(controller.finalization.safetyError).toBeNull();
+    expect(controller.finalization.visible).toBe(true);
+    expect(controller.finalization.canAcknowledge).toBe(false);
+    const job: ExperimentFinalization = {
+      experiment_id: INFO.id, name: INFO.name, directory: "saved/run",
+      complete: true, acknowledged: false, cancel_requested: false,
+      tasks: [{ id: "gopro", label: "GoPro", state: "failed", phase: "transfer",
+        received_bytes: 10, total_bytes: null, error: "Camera unavailable", retryable: true, cancellable: false }],
+    };
+    api.experimentFinalization.mockResolvedValue(job);
+    await controller.finalization.refresh();
+    expect(controller.finalization.error).toBeNull();
+    expect(controller.finalization.terminal).toBe(true);
+    api.retryExperimentFinalization.mockResolvedValue({ ...job, complete: false });
+    await controller.finalization.retry();
+    expect(api.retryExperimentFinalization).toHaveBeenCalledExactlyOnceWith(INFO.id);
+    expect(controller.finalization.canAcknowledge).toBe(false);
+    expect(calls).toEqual(["prepare-stop", "safe-off", "save"]);
+  });
+
+  it("distinguishes an unsuccessful save response from an unsuccessful safety shutdown", async () => {
+    const { controller, api, calls } = setup([]);
+    api.stopExperiment.mockRejectedValueOnce(new Error("Save response lost"));
+    api.experimentFinalization.mockResolvedValue({
+      experiment_id: INFO.id, name: INFO.name, directory: INFO.directory,
+      complete: true, acknowledged: false, cancel_requested: false,
+      tasks: [{ id: "journal", label: "Journal", state: "failed", phase: "save",
+        received_bytes: 0, total_bytes: null, error: "Disk unavailable", retryable: true, cancellable: false }],
+    });
+    await expect(controller.stop()).rejects.toThrow("Save response lost");
+    expect(controller.finalization.safetyError).toBeNull();
+    expect(api.experimentFinalization).toHaveBeenCalledWith(INFO.id);
+    expect(controller.finalization.job?.tasks[0]?.error).toBe("Disk unavailable");
+    await expect(controller.stop()).rejects.toThrow("retry artifacts");
+    await controller.finalization.refresh();
+    expect(calls).toEqual(["prepare-stop", "safe-off"]);
+  });
+
+  it.each(["starting", "idle", "failed", "disabled"] as const)("requires enabled GoPro recording rather than %s", async (state) => {
+    const { controller, api, advance } = setup([]);
+    const camera = cameraStatus();
+    camera.gopro = { enabled: true, model: "hero3", state, error: state === "failed" ? "SD full" : null };
+    api.cameraStatus.mockResolvedValue(camera);
+    await controller.refresh();
+    advance(1000);
+    await expect(controller.requireActive("arm")).rejects.toThrow("GoPro");
+    expect(controller.videoCheck.detail).not.toContain("No cameras");
+    expect(controller.controlsReady).toBe(false);
+    camera.gopro.state = "recording";
+    camera.gopro.error = null;
+    await controller.requireActive("arm");
+    expect(controller.videoCheck.detail).toBe("Recordings verified");
+    camera.gopro.enabled = false;
+    camera.gopro.state = "disabled";
+    await expect(controller.requireActive("arm")).rejects.toThrow("GoPro");
+  });
+
   it("reports onboard download start and completion after saving, ignoring other experiments", async () => {
     const { controller, api, write } = setup([]);
     await controller.stop();
@@ -137,6 +329,8 @@ describe("experiment controller", () => {
     await controller.refresh();
     feedRpm(50);
     await expect(controller.stop()).rejects.toThrow("Rotor still turning");
+    expect(controller.finalization.safetyError).toContain("Rotor still turning");
+    expect(controller.finalization.artifactsStarted).toBe(false);
     expect(passive.stop).not.toHaveBeenCalled();
     expect(api.stopExperiment).not.toHaveBeenCalled();
     expect(controller.running).toBe(false);
@@ -146,6 +340,7 @@ describe("experiment controller", () => {
     await expect(controller.requireActive("Motor start")).rejects.toThrow("start an experiment first");
     feedRpm(0);
     await controller.stop();
+    expect(controller.finalization.safetyError).toBeNull();
     expect(api.stopExperiment).toHaveBeenCalledWith(INFO.id);
     expect(controller.stage).toBe("idle");
   });

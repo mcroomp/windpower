@@ -21,9 +21,13 @@ class Element extends EventTarget {
 }
 
 class Recorder extends EventTarget {
-  static isTypeSupported() { return true; }
-  mimeType = "video/webm";
+  mimeType: string;
+  videoBitsPerSecond = 12_000_000;
   state = "inactive";
+  constructor(_stream: unknown, readonly options: { mimeType: string }) {
+    super();
+    this.mimeType = options.mimeType;
+  }
   start() { this.state = "recording"; }
   stop() {
     this.state = "inactive";
@@ -31,7 +35,10 @@ class Recorder extends EventTarget {
   }
 }
 
-function setup(saved: Record<string, string> = {}, permission = "prompt") {
+function setup(
+  saved: Record<string, string> = {}, permission = "prompt",
+  supportedTypes = ["video/mp4", "video/webm"], reportedMime?: string,
+) {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => {
     const id = match[1]!;
     return [id, new Element(id)];
@@ -73,23 +80,101 @@ function setup(saved: Record<string, string> = {}, permission = "prompt") {
   const fetch = vi.fn(async (_url: string, _init?: RequestInit) => ({
     ok: true, json: async () => ({ active: server.active }),
   }));
+  const recorders: Recorder[] = [];
+  class DeviceRecorder extends Recorder {
+    static isTypeSupported(type: string) { return supportedTypes.includes(type); }
+    constructor(stream: unknown, options: { mimeType: string }) {
+      super(stream, options);
+      if (reportedMime !== undefined) this.mimeType = reportedMime;
+      recorders.push(this);
+    }
+  }
   const context = createContext({
     document: { getElementById: element, addEventListener: vi.fn(), createElement: vi.fn(() => canvas) },
     navigator: {
       mediaDevices: { getUserMedia },
       permissions: { query: async () => ({ state: permission }) },
     },
-    window: { isSecureContext: true, MediaRecorder: Recorder },
-    MediaRecorder: Recorder, Blob, crypto,
+    window: { isSecureContext: true, MediaRecorder: DeviceRecorder },
+    MediaRecorder: DeviceRecorder, Blob, crypto,
     localStorage, sessionStorage: localStorage,
     setInterval: vi.fn(() => 1), clearInterval: vi.fn(), setTimeout,
     fetch,
   });
   runInContext(script, context);
-  return { context, element, storage, track, stream, getUserMedia, server, canvas, fetch };
+  return { context, element, storage, track, stream, getUserMedia, server, canvas, fetch, recorders };
 }
 
 describe("phone camera capture settings", () => {
+  it("leaves bitrate automatic and reports the selected encoder settings only while recording", async () => {
+    const mime = "video/mp4;codecs=avc1.42E01E,mp4a.40.2";
+    const { context, server, recorders, fetch } = setup({}, "prompt", ["video/mp4"], mime);
+    await runInContext("enableCamera()", context);
+    server.active = { id: "run", name: "Run" };
+    await runInContext("sendHeartbeat()", context);
+    expect(recorders[0]!.options).toEqual({ mimeType: "video/mp4" });
+    await runInContext("sendHeartbeat()", context);
+    const capture = () => {
+      const request = fetch.mock.calls.filter(([url]) => url.includes("/heartbeat")).at(-1)?.[1];
+      if (typeof request?.body !== "string") throw new Error("Missing heartbeat JSON");
+      return JSON.parse(request.body).capture;
+    };
+    expect(capture()).toMatchObject({ mime_type: mime, video_bits_per_second: 12_000_000 });
+    server.active = null;
+    await runInContext("sendHeartbeat()", context);
+    await runInContext("sendHeartbeat()", context);
+    expect(capture()).toMatchObject({ mime_type: null, video_bits_per_second: null });
+  });
+
+  it.each([
+    [["video/mp4", "video/webm"], "video/mp4"],
+    [["video/webm"], "video/webm"],
+    [["video/webm;codecs=vp8,opus"], "video/webm;codecs=vp8,opus"],
+  ])("records using the first supported container and uploads its actual MIME type", async (supported, expected) => {
+    const { context, server, recorders, fetch } = setup({}, "prompt", supported);
+    await runInContext("enableCamera()", context);
+    server.active = { id: "run", name: "Run" };
+    await runInContext("sendHeartbeat()", context);
+    const recorder = recorders[0]!;
+    expect(recorder.mimeType).toBe(expected);
+    expect(recorder.state).toBe("recording");
+    const event = new Event("dataavailable");
+    Object.defineProperty(event, "data", { value: new Blob(["video"]) });
+    recorder.dispatchEvent(event);
+    await vi.waitFor(() => {
+      const upload = fetch.mock.calls.find(([url]) => url.includes("/video/"));
+      expect(upload?.[1]?.headers).toEqual({ "Content-Type": expected });
+    });
+  });
+
+  it.each(["video/mp4;codecs=avc1.42E01E", ""])(
+    "uses the recorder-reported MIME type or its requested container when reported as %s",
+    async (reportedMime) => {
+      const { context, server, recorders, fetch } = setup({}, "prompt", ["video/mp4"], reportedMime);
+      await runInContext("enableCamera()", context);
+      server.active = { id: "run", name: "Run" };
+      await runInContext("sendHeartbeat()", context);
+      const event = new Event("dataavailable");
+      Object.defineProperty(event, "data", { value: new Blob(["video"]) });
+      recorders[0]!.dispatchEvent(event);
+      await vi.waitFor(() => {
+        const upload = fetch.mock.calls.find(([url]) => url.includes("/video/"));
+        expect(upload?.[1]?.headers).toEqual({ "Content-Type": reportedMime || "video/mp4" });
+      });
+    },
+  );
+
+  it("reports an unsupported recorder instead of claiming a video format", async () => {
+    const { context, server, recorders, element } = setup({}, "prompt", []);
+    await runInContext("enableCamera()", context);
+    server.active = { id: "run", name: "Run" };
+    await runInContext("sendHeartbeat()", context);
+    expect(recorders).toHaveLength(0);
+    expect(element("status").className).toBe("error");
+    expect(element("status").textContent).toContain("does not support MP4 or WebM");
+    expect(element("state").textContent).not.toContain("Recording");
+  });
+
   it("disables presets outside reported ranges without probing combinations", async () => {
     const { context, element, track, getUserMedia } = setup();
     track.getCapabilities.mockReturnValue({
@@ -177,7 +262,8 @@ describe("phone camera capture settings", () => {
       const request = fetch.mock.calls.at(-1)?.[1];
       if (typeof request?.body !== "string") throw new Error("Missing heartbeat JSON");
       expect(JSON.parse(request.body).capture).toEqual({
-        width: 1920, height: 1080, frame_rate: 30, preview: "data:image/jpeg;base64,/9j/2Q==",
+        width: 1920, height: 1080, frame_rate: 30, mime_type: null, video_bits_per_second: null,
+        preview: "data:image/jpeg;base64,/9j/2Q==",
       });
     },
   );

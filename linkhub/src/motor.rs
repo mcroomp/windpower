@@ -1975,6 +1975,7 @@ mod tests {
                 directory: directory.path().join("experiments"),
                 time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
                 camera: None,
+                gopro: None,
             }),
             None,
             false,
@@ -2176,6 +2177,7 @@ mod tests {
                 directory: directory.path().join("experiments"),
                 time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
                 camera: None,
+                gopro: None,
             }),
             None,
             false,
@@ -2232,6 +2234,17 @@ mod tests {
             .0,
             StatusCode::CONFLICT
         );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/experiment/{}/finalization/retry", id.as_str().unwrap()),
+                json!({})
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
 
         *lock(&failures) = false;
         motor.stop_supervisor();
@@ -2265,13 +2278,14 @@ mod tests {
             call(
                 &app,
                 "POST",
-                "/v1/experiment/stop",
-                json!({"experiment_id": id})
+                &format!("/v1/experiment/{}/finalization/retry", id.as_str().unwrap()),
+                json!({})
             )
             .await
             .0,
             StatusCode::OK
         );
+        assert!(log_path.is_file());
         motor.close().await.unwrap();
         journal.shutdown().await.unwrap();
         task.await.unwrap();
@@ -2300,6 +2314,7 @@ mod tests {
                 directory: directory.path().join("experiments"),
                 time_synchronizer: Arc::new(crate::clock::tests::TestSynchronizer(Ok(0))),
                 camera: None,
+                gopro: None,
             }),
             None,
             false,

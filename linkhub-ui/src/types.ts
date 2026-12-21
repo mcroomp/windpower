@@ -101,6 +101,28 @@ export interface SavedExperiment {
   path: string | null;
 }
 
+export interface ArtifactTask {
+  id: string;
+  label: string;
+  state: "pending" | "running" | "complete" | "skipped" | "failed" | "cancelled";
+  phase: string;
+  received_bytes: number;
+  total_bytes: number | null;
+  error: string | null;
+  retryable: boolean;
+  cancellable: boolean;
+}
+
+export interface ExperimentFinalization {
+  experiment_id: string;
+  name: string;
+  directory: string;
+  tasks: ArtifactTask[];
+  complete: boolean;
+  acknowledged: boolean;
+  cancel_requested: boolean;
+}
+
 export interface CameraVideo {
   stream: string;
   file: string;
@@ -115,11 +137,23 @@ export interface CameraPhone {
   label: string;
   /** Experiment the phone reports it is recording, if any. */
   recording: string | null;
-  capture: { width: number | null; height: number | null; frame_rate: number | null } | null;
+  capture: {
+    width: number | null;
+    height: number | null;
+    frame_rate: number | null;
+    mime_type: string | null;
+    video_bits_per_second: number | null;
+  } | null;
   last_seen_ns: number;
 }
 
 export interface CameraStatus {
+  gopro: {
+    enabled: boolean;
+    model: string | null;
+    state: "disabled" | "starting" | "recording" | "idle" | "failed";
+    error: string | null;
+  };
   now_ns: number;
   /** HTTPS camera-page URL for phones; null when unavailable (see `reason`). */
   url: string | null;
